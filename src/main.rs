@@ -1,0 +1,93 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use fast_remote_sync::sender::{push, PushConfig};
+
+#[derive(Debug, Parser)]
+#[command(name = "frs")]
+#[command(about = "Fast rsync-style directory push over SSH")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Push a local directory's contents to [user@]host:/path.
+    Push(PushArgs),
+    /// Internal receiver command used by the local sender over SSH.
+    #[command(hide = true)]
+    Server,
+}
+
+#[derive(Debug, Args)]
+struct PushArgs {
+    /// Local source directory whose contents will be synced.
+    source: PathBuf,
+
+    /// Remote destination in [user@]host:/path form.
+    destination: String,
+
+    /// Delete remote files that are not present in the source manifest.
+    #[arg(long)]
+    delete: bool,
+
+    /// Show the transfer plan without changing the remote filesystem.
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+
+    /// Compare file checksums instead of relying on size and mtime.
+    #[arg(short = 'c', long)]
+    checksum: bool,
+
+    /// Exclude a path pattern. Basename patterns match at any depth.
+    #[arg(long = "exclude")]
+    excludes: Vec<String>,
+
+    /// Do not preserve file and directory mtimes.
+    #[arg(long)]
+    no_preserve_times: bool,
+
+    /// Do not preserve Unix permission bits.
+    #[arg(long)]
+    no_preserve_mode: bool,
+
+    /// Add -C to the SSH invocation.
+    #[arg(long)]
+    ssh_compression: bool,
+
+    /// Extra argument passed directly to ssh. Repeat for multiple arguments.
+    #[arg(long = "ssh-arg")]
+    ssh_args: Vec<String>,
+
+    /// Receiver binary to execute on the remote host.
+    #[arg(long, default_value = "frs")]
+    remote_program: String,
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("frs: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> fast_remote_sync::Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Push(args) => push(PushConfig {
+            source: args.source,
+            destination: args.destination,
+            excludes: args.excludes,
+            delete: args.delete,
+            dry_run: args.dry_run,
+            checksum: args.checksum,
+            preserve_times: !args.no_preserve_times,
+            preserve_mode: !args.no_preserve_mode,
+            ssh_compression: args.ssh_compression,
+            ssh_args: args.ssh_args,
+            remote_program: args.remote_program,
+        }),
+        Commands::Server => fast_remote_sync::receiver::serve_stdio(),
+    }
+}

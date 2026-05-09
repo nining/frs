@@ -1,0 +1,141 @@
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
+use std::thread;
+
+use fast_remote_sync::filter::PathFilter;
+use fast_remote_sync::model::{
+    EntryKind, ManifestEntry, PlanAction, SyncOptions, TransferHeader, PROTOCOL_VERSION,
+};
+use fast_remote_sync::protocol::{read_frame, write_frame, Frame};
+use fast_remote_sync::receiver::run_server_with_io;
+use fast_remote_sync::scan::{scan_directory, ScanOptions};
+use tempfile::tempdir;
+
+#[test]
+fn receiver_applies_manifest_plan_and_delete() {
+    let source_dir = tempdir().unwrap();
+    let dest_dir = tempdir().unwrap();
+
+    fs::create_dir(source_dir.path().join("dir")).unwrap();
+    fs::write(source_dir.path().join("dir/file.txt"), b"new contents").unwrap();
+    symlink("dir/file.txt", source_dir.path().join("link")).unwrap();
+
+    fs::write(dest_dir.path().join("old.txt"), b"remove me").unwrap();
+
+    let filter = PathFilter::new(&[]).unwrap();
+    let manifest = scan_directory(
+        source_dir.path(),
+        &ScanOptions {
+            checksum: true,
+            filter: &filter,
+            missing_root_is_empty: false,
+        },
+    )
+    .unwrap();
+    let source_entries: BTreeMap<String, ManifestEntry> = manifest
+        .entries
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.clone()))
+        .collect();
+
+    let options = SyncOptions {
+        dest_root: dest_dir.path().to_string_lossy().into_owned(),
+        excludes: Vec::new(),
+        delete: true,
+        dry_run: false,
+        checksum: true,
+        preserve_times: true,
+        preserve_mode: true,
+    };
+
+    let (client_to_server, server_input) = UnixStream::pair().unwrap();
+    let (server_output, client_from_server) = UnixStream::pair().unwrap();
+
+    let server = thread::spawn(move || {
+        run_server_with_io(BufReader::new(server_input), BufWriter::new(server_output))
+    });
+
+    let mut writer = BufWriter::new(client_to_server);
+    let mut reader = BufReader::new(client_from_server);
+
+    write_frame(
+        &mut writer,
+        &Frame::Init {
+            version: PROTOCOL_VERSION,
+            options,
+            manifest,
+        },
+    )
+    .unwrap();
+
+    let plan = match read_frame(&mut reader).unwrap() {
+        Frame::Plan { plan } => plan,
+        other => panic!("expected plan, got {other:?}"),
+    };
+
+    assert_eq!(plan.stats.files_to_transfer, 1);
+    assert_eq!(plan.stats.symlinks_to_create, 1);
+    assert_eq!(plan.stats.deletes, 1);
+
+    for action in &plan.actions {
+        if let PlanAction::TransferFile { path, .. } = action {
+            send_file(
+                source_dir.path(),
+                &mut writer,
+                source_entries.get(path).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    write_frame(&mut writer, &Frame::End).unwrap();
+
+    let done = match read_frame(&mut reader).unwrap() {
+        Frame::Done { stats } => stats,
+        other => panic!("expected done, got {other:?}"),
+    };
+    assert_eq!(done.files_written, 1);
+    assert_eq!(done.symlinks_written, 1);
+    assert_eq!(done.deletes, 1);
+
+    server.join().unwrap().unwrap();
+
+    assert_eq!(
+        fs::read(dest_dir.path().join("dir/file.txt")).unwrap(),
+        b"new contents"
+    );
+    assert!(!dest_dir.path().join("old.txt").exists());
+    assert_eq!(
+        fs::read_link(dest_dir.path().join("link")).unwrap(),
+        std::path::PathBuf::from("dir/file.txt")
+    );
+}
+
+fn send_file<W: Write>(
+    source_root: &std::path::Path,
+    writer: &mut W,
+    entry: &ManifestEntry,
+) -> io::Result<()> {
+    assert_eq!(entry.kind, EntryKind::File);
+    write_frame(
+        writer,
+        &Frame::File {
+            header: TransferHeader {
+                path: entry.path.clone(),
+                len: entry.len,
+                mode: entry.mode,
+                mtime_sec: entry.mtime_sec,
+                mtime_nsec: entry.mtime_nsec,
+                checksum: entry.checksum.clone(),
+            },
+        },
+    )
+    .unwrap();
+    let mut file = File::open(source_root.join(&entry.path))?;
+    io::copy(&mut file, writer)?;
+    Ok(())
+}

@@ -1,0 +1,419 @@
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use filetime::{set_file_mtime, FileTime};
+
+use crate::error::{FrsError, Result};
+use crate::filter::PathFilter;
+use crate::model::{
+    validate_relative_path, ApplyStats, EntryKind, PlanAction, SyncOptions, SyncPlan,
+    TransferHeader, PROTOCOL_VERSION,
+};
+use crate::planner::build_plan;
+use crate::protocol::{read_frame, write_frame, Frame};
+use crate::scan::{hash_file, scan_directory, ScanOptions};
+
+pub fn serve_stdio() -> Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let reader = BufReader::new(stdin.lock());
+    let writer = BufWriter::new(stdout.lock());
+    run_server_with_io(reader, writer)
+}
+
+pub fn run_server_with_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Result<()> {
+    match run_server_inner(&mut reader, &mut writer) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = write_frame(
+                &mut writer,
+                &Frame::Error {
+                    message: err.to_string(),
+                },
+            );
+            Err(err)
+        }
+    }
+}
+
+fn run_server_inner<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<()> {
+    let init = read_frame(reader)?;
+    let Frame::Init {
+        version,
+        options,
+        manifest,
+    } = init
+    else {
+        return Err(FrsError::Protocol(
+            "first receiver frame must be init".to_string(),
+        ));
+    };
+
+    if version != PROTOCOL_VERSION {
+        return Err(FrsError::Protocol(format!(
+            "unsupported protocol version {version}, expected {PROTOCOL_VERSION}"
+        )));
+    }
+
+    let filter = PathFilter::new(&options.excludes)?;
+    let dest_root = PathBuf::from(&options.dest_root);
+    if !options.dry_run {
+        fs::create_dir_all(&dest_root).map_err(|err| {
+            FrsError::io(
+                format!("create destination root {}", dest_root.display()),
+                err,
+            )
+        })?;
+    }
+
+    let dest_manifest = scan_directory(
+        &dest_root,
+        &ScanOptions {
+            checksum: options.checksum,
+            filter: &filter,
+            missing_root_is_empty: true,
+        },
+    )?;
+    let plan = build_plan(&manifest, &dest_manifest, &options);
+
+    write_frame(writer, &Frame::Plan { plan: plan.clone() })?;
+
+    let mut applier = ReceiverApplier::new(dest_root, options, plan);
+    applier.prepare()?;
+
+    loop {
+        match read_frame(reader)? {
+            Frame::File { header } => {
+                applier.receive_file(reader, &header)?;
+            }
+            Frame::End => {
+                let stats = applier.finish()?;
+                write_frame(writer, &Frame::Done { stats })?;
+                return Ok(());
+            }
+            Frame::Error { message } => {
+                return Err(FrsError::Protocol(format!(
+                    "sender returned error frame: {message}"
+                )));
+            }
+            other => {
+                return Err(FrsError::Protocol(format!(
+                    "unexpected receiver frame after plan: {other:?}"
+                )));
+            }
+        }
+    }
+}
+
+struct ReceiverApplier {
+    root: PathBuf,
+    options: SyncOptions,
+    plan: SyncPlan,
+    expected_files: BTreeSet<String>,
+    received_files: BTreeSet<String>,
+    stats: ApplyStats,
+    temp_counter: u64,
+}
+
+impl ReceiverApplier {
+    fn new(root: PathBuf, options: SyncOptions, plan: SyncPlan) -> Self {
+        let expected_files = plan
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PlanAction::TransferFile { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+
+        Self {
+            root,
+            options,
+            plan,
+            expected_files,
+            received_files: BTreeSet::new(),
+            stats: ApplyStats::default(),
+            temp_counter: 0,
+        }
+    }
+
+    fn prepare(&mut self) -> Result<()> {
+        if self.options.dry_run {
+            return Ok(());
+        }
+
+        self.apply_deletes()?;
+        self.ensure_dirs()?;
+        self.create_symlinks()?;
+        Ok(())
+    }
+
+    fn apply_deletes(&mut self) -> Result<()> {
+        let mut deletes: Vec<_> = self
+            .plan
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PlanAction::Delete { path, entry_kind } => Some((path.as_str(), entry_kind)),
+                _ => None,
+            })
+            .collect();
+
+        deletes.sort_by(|left, right| {
+            let left_depth = left.0.matches('/').count();
+            let right_depth = right.0.matches('/').count();
+            right_depth
+                .cmp(&left_depth)
+                .then_with(|| right.0.cmp(left.0))
+        });
+
+        for (path, entry_kind) in deletes {
+            let full_path = self.destination_path(path)?;
+            match entry_kind {
+                EntryKind::Directory => {
+                    if full_path.exists() {
+                        fs::remove_dir_all(&full_path).map_err(|err| {
+                            FrsError::io(format!("delete directory {}", full_path.display()), err)
+                        })?;
+                        self.stats.deletes += 1;
+                    }
+                }
+                EntryKind::File | EntryKind::Symlink => {
+                    if fs::symlink_metadata(&full_path).is_ok() {
+                        fs::remove_file(&full_path).map_err(|err| {
+                            FrsError::io(format!("delete file {}", full_path.display()), err)
+                        })?;
+                        self.stats.deletes += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn ensure_dirs(&mut self) -> Result<()> {
+        let dirs: Vec<_> = self
+            .plan
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PlanAction::EnsureDir {
+                    path,
+                    mode,
+                    mtime_sec,
+                    mtime_nsec,
+                } => Some((path.clone(), *mode, *mtime_sec, *mtime_nsec)),
+                _ => None,
+            })
+            .collect();
+
+        for (path, mode, _mtime_sec, _mtime_nsec) in dirs {
+            let full_path = self.destination_path(&path)?;
+            fs::create_dir_all(&full_path).map_err(|err| {
+                FrsError::io(format!("create directory {}", full_path.display()), err)
+            })?;
+            if self.options.preserve_mode {
+                set_mode(&full_path, mode)?;
+            }
+            self.stats.dirs_ensured += 1;
+        }
+
+        Ok(())
+    }
+
+    fn create_symlinks(&mut self) -> Result<()> {
+        let symlinks: Vec<_> = self
+            .plan
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PlanAction::CreateSymlink { path, target } => Some((path.clone(), target.clone())),
+                _ => None,
+            })
+            .collect();
+
+        for (path, target) in symlinks {
+            let full_path = self.destination_path(&path)?;
+            if let Some(parent) = full_path.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    FrsError::io(format!("create parent {}", parent.display()), err)
+                })?;
+            }
+            if fs::symlink_metadata(&full_path).is_ok() {
+                fs::remove_file(&full_path).map_err(|err| {
+                    FrsError::io(format!("replace symlink {}", full_path.display()), err)
+                })?;
+            }
+            symlink(&target, &full_path).map_err(|err| {
+                FrsError::io(format!("create symlink {}", full_path.display()), err)
+            })?;
+            self.stats.symlinks_written += 1;
+        }
+
+        Ok(())
+    }
+
+    fn receive_file<R: Read>(&mut self, reader: &mut R, header: &TransferHeader) -> Result<()> {
+        validate_relative_path(&header.path)?;
+
+        if self.options.dry_run {
+            return Err(FrsError::Protocol(format!(
+                "sender sent file {} during dry-run",
+                header.path
+            )));
+        }
+
+        if !self.expected_files.contains(&header.path) {
+            return Err(FrsError::Protocol(format!(
+                "unexpected file payload for {}",
+                header.path
+            )));
+        }
+        if !self.received_files.insert(header.path.clone()) {
+            return Err(FrsError::Protocol(format!(
+                "duplicate file payload for {}",
+                header.path
+            )));
+        }
+
+        let dest_path = self.destination_path(&header.path)?;
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| FrsError::io(format!("create parent {}", parent.display()), err))?;
+        }
+
+        let temp_path = self.next_temp_path(&dest_path);
+        let mut temp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|err| {
+                FrsError::io(format!("create temp file {}", temp_path.display()), err)
+            })?;
+
+        let copied = io::copy(&mut reader.take(header.len), &mut temp_file)
+            .map_err(|err| FrsError::io(format!("receive file {}", header.path), err))?;
+        if copied != header.len {
+            return Err(FrsError::Protocol(format!(
+                "file {} ended after {copied} bytes, expected {}",
+                header.path, header.len
+            )));
+        }
+        temp_file
+            .sync_all()
+            .map_err(|err| FrsError::io(format!("sync temp file {}", temp_path.display()), err))?;
+        drop(temp_file);
+
+        if let Some(expected) = &header.checksum {
+            let actual = hash_file(&temp_path)?;
+            if &actual != expected {
+                let _ = fs::remove_file(&temp_path);
+                return Err(FrsError::Protocol(format!(
+                    "checksum mismatch for {}: expected {expected}, got {actual}",
+                    header.path
+                )));
+            }
+        }
+
+        if self.options.preserve_mode {
+            set_mode(&temp_path, header.mode)?;
+        }
+        if self.options.preserve_times {
+            set_mtime(&temp_path, header.mtime_sec, header.mtime_nsec)?;
+        }
+
+        fs::rename(&temp_path, &dest_path).map_err(|err| {
+            FrsError::io(
+                format!("rename {} to {}", temp_path.display(), dest_path.display()),
+                err,
+            )
+        })?;
+
+        self.stats.files_written += 1;
+        self.stats.bytes_written += header.len;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<ApplyStats> {
+        if !self.options.dry_run && self.received_files != self.expected_files {
+            let missing: Vec<_> = self
+                .expected_files
+                .difference(&self.received_files)
+                .cloned()
+                .collect();
+            return Err(FrsError::Protocol(format!(
+                "sender omitted {} planned file payload(s): {}",
+                missing.len(),
+                missing.join(", ")
+            )));
+        }
+
+        if !self.options.dry_run && self.options.preserve_times {
+            self.restore_dir_times()?;
+        }
+
+        Ok(self.stats)
+    }
+
+    fn restore_dir_times(&self) -> Result<()> {
+        let mut dirs: Vec<_> = self
+            .plan
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PlanAction::EnsureDir {
+                    path,
+                    mtime_sec,
+                    mtime_nsec,
+                    ..
+                } => Some((path.as_str(), *mtime_sec, *mtime_nsec)),
+                _ => None,
+            })
+            .collect();
+        dirs.sort_by(|left, right| {
+            let left_depth = left.0.matches('/').count();
+            let right_depth = right.0.matches('/').count();
+            right_depth.cmp(&left_depth)
+        });
+
+        for (path, mtime_sec, mtime_nsec) in dirs {
+            let full_path = self.destination_path(path)?;
+            set_mtime(&full_path, mtime_sec, mtime_nsec)?;
+        }
+
+        Ok(())
+    }
+
+    fn destination_path(&self, relative: &str) -> Result<PathBuf> {
+        validate_relative_path(relative)?;
+        Ok(self.root.join(relative))
+    }
+
+    fn next_temp_path(&mut self, dest_path: &Path) -> PathBuf {
+        self.temp_counter += 1;
+        let parent = dest_path.parent().unwrap_or(&self.root);
+        let name = dest_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("file");
+        parent.join(format!(
+            ".{name}.frs-tmp-{}-{}",
+            std::process::id(),
+            self.temp_counter
+        ))
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|err| FrsError::io(format!("set mode {:o} on {}", mode, path.display()), err))
+}
+
+fn set_mtime(path: &Path, sec: i64, nsec: u32) -> Result<()> {
+    set_file_mtime(path, FileTime::from_unix_time(sec, nsec))
+        .map_err(|err| FrsError::io(format!("set mtime on {}", path.display()), err))
+}
