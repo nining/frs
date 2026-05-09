@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use crate::error::{FrsError, Result};
@@ -76,6 +77,48 @@ pub fn spawn_server(
     command
         .spawn()
         .map_err(|err| FrsError::io(format!("spawn ssh to {}", remote.host), err))
+}
+
+pub fn install_remote_binary(
+    local_bin: &Path,
+    remote: &RemoteSpec,
+    ssh_args: &[String],
+) -> Result<()> {
+    if !local_bin.is_file() {
+        return Err(FrsError::RemoteProcess(format!(
+            "local binary does not exist: {}",
+            local_bin.display()
+        )));
+    }
+
+    let remote_target = format!("{}:{}", remote.host, remote.path);
+    let scp_status = Command::new("scp")
+        .args(ssh_args)
+        .arg(local_bin)
+        .arg(&remote_target)
+        .status()
+        .map_err(|err| FrsError::io(format!("spawn scp to {}", remote.host), err))?;
+    if !scp_status.success() {
+        return Err(FrsError::RemoteProcess(format!(
+            "scp exited with status {scp_status}"
+        )));
+    }
+
+    let chmod_status = Command::new("ssh")
+        .args(ssh_args)
+        .arg(&remote.host)
+        .arg("chmod")
+        .arg("755")
+        .arg(&remote.path)
+        .status()
+        .map_err(|err| FrsError::io(format!("spawn ssh chmod on {}", remote.host), err))?;
+    if !chmod_status.success() {
+        return Err(FrsError::RemoteProcess(format!(
+            "remote chmod exited with status {chmod_status}"
+        )));
+    }
+
+    Ok(())
 }
 
 fn ssh_performance_args(

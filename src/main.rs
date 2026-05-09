@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fast_remote_sync::model::CompressionMode;
+use fast_remote_sync::remote::{install_remote_binary, RemoteSpec};
 use fast_remote_sync::sender::{push, PushConfig};
 
 #[derive(Debug, Parser)]
@@ -16,6 +17,8 @@ struct Cli {
 enum Commands {
     /// Push a local directory's contents to [user@]host:/path.
     Push(PushArgs),
+    /// Upload this frs binary to a remote host path and mark it executable.
+    InstallRemote(InstallRemoteArgs),
     /// Internal receiver command used by the local sender over SSH.
     #[command(hide = true)]
     Server,
@@ -110,6 +113,20 @@ struct PushArgs {
     remote_program: String,
 }
 
+#[derive(Debug, Args)]
+struct InstallRemoteArgs {
+    /// Remote install target in [user@]host:/path form.
+    destination: String,
+
+    /// Local frs binary to upload. Defaults to the currently running executable.
+    #[arg(long)]
+    local_bin: Option<PathBuf>,
+
+    /// Extra argument passed directly to both scp and ssh. Repeat for multiple arguments.
+    #[arg(long = "ssh-arg")]
+    ssh_args: Vec<String>,
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("frs: {err}");
@@ -144,6 +161,16 @@ fn run() -> fast_remote_sync::Result<()> {
             ssh_args: args.ssh_args,
             remote_program: args.remote_program,
         }),
+        Commands::InstallRemote(args) => {
+            let local_bin = match args.local_bin {
+                Some(path) => path,
+                None => std::env::current_exe().map_err(|err| {
+                    fast_remote_sync::FrsError::io("resolve current executable", err)
+                })?,
+            };
+            let remote = RemoteSpec::parse(&args.destination)?;
+            install_remote_binary(&local_bin, &remote, &args.ssh_args)
+        }
         Commands::Server => fast_remote_sync::receiver::serve_stdio(),
     }
 }
