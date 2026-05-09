@@ -5,6 +5,8 @@ use std::path::{Component, Path};
 use crate::error::{FrsError, Result};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const CACHE_DIR_NAME: &str = ".frs-cache";
+pub const CACHE_DB_FILE_NAME: &str = "frs.db";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +24,8 @@ pub struct ManifestEntry {
     pub mode: u32,
     pub mtime_sec: i64,
     pub mtime_nsec: u32,
+    pub dev: u64,
+    pub ino: u64,
     pub checksum: Option<String>,
     pub link_target: Option<String>,
 }
@@ -44,6 +48,7 @@ impl Manifest {
 pub struct SyncOptions {
     pub dest_root: String,
     pub excludes: Vec<String>,
+    pub cache_db: Option<String>,
     pub delete: bool,
     pub dry_run: bool,
     pub checksum: bool,

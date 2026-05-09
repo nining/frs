@@ -3,10 +3,12 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use crate::cache::MetadataCache;
 use crate::error::{FrsError, Result};
 use crate::filter::PathFilter;
 use crate::model::{
-    EntryKind, ManifestEntry, PlanAction, SyncOptions, TransferHeader, PROTOCOL_VERSION,
+    EntryKind, ManifestEntry, PlanAction, SyncOptions, TransferHeader, CACHE_DIR_NAME,
+    PROTOCOL_VERSION,
 };
 use crate::protocol::{read_frame, write_frame, Frame};
 use crate::remote::{spawn_server, RemoteSpec};
@@ -22,6 +24,9 @@ pub struct PushConfig {
     pub checksum: bool,
     pub preserve_times: bool,
     pub preserve_mode: bool,
+    pub use_cache: bool,
+    pub cache_db: Option<PathBuf>,
+    pub remote_cache_db: Option<String>,
     pub ssh_compression: bool,
     pub ssh_args: Vec<String>,
     pub remote_program: String,
@@ -29,17 +34,34 @@ pub struct PushConfig {
 
 pub fn push(config: PushConfig) -> Result<()> {
     let remote = RemoteSpec::parse(&config.destination)?;
-    let filter = PathFilter::new(&config.excludes)?;
+    let excludes = effective_excludes(&config.excludes);
+    let filter = PathFilter::new(&excludes)?;
     let source_root = config.source;
+    let mut local_cache = if config.use_cache {
+        let cache_path = config
+            .cache_db
+            .clone()
+            .unwrap_or_else(|| MetadataCache::default_path(&source_root));
+        Some(MetadataCache::open(cache_path)?)
+    } else {
+        None
+    };
 
-    let manifest = scan_directory(
-        &source_root,
-        &ScanOptions {
-            checksum: config.checksum,
-            filter: &filter,
-            missing_root_is_empty: false,
-        },
-    )?;
+    let manifest = {
+        let cache_ref = local_cache.as_ref();
+        scan_directory(
+            &source_root,
+            &ScanOptions {
+                checksum: config.checksum,
+                filter: &filter,
+                missing_root_is_empty: false,
+                cache: cache_ref,
+            },
+        )?
+    };
+    if let Some(cache) = local_cache.as_mut() {
+        cache.replace_manifest(&manifest)?;
+    }
     let source_entries: BTreeMap<_, _> = manifest
         .entries
         .iter()
@@ -48,7 +70,17 @@ pub fn push(config: PushConfig) -> Result<()> {
 
     let options = SyncOptions {
         dest_root: remote.path.clone(),
-        excludes: config.excludes,
+        excludes,
+        cache_db: if config.use_cache {
+            Some(config.remote_cache_db.clone().unwrap_or_else(|| {
+                format!(
+                    "{}/{CACHE_DIR_NAME}/frs.db",
+                    remote.path.trim_end_matches('/')
+                )
+            }))
+        } else {
+            None
+        },
         delete: config.delete,
         dry_run: config.dry_run,
         checksum: config.checksum,
@@ -141,6 +173,12 @@ pub fn push(config: PushConfig) -> Result<()> {
     );
 
     Ok(())
+}
+
+fn effective_excludes(excludes: &[String]) -> Vec<String> {
+    let mut effective = excludes.to_vec();
+    effective.push(format!("{CACHE_DIR_NAME}/"));
+    effective
 }
 
 fn send_file<W: Write>(source_root: &Path, writer: &mut W, entry: &ManifestEntry) -> Result<()> {

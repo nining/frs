@@ -53,7 +53,12 @@ fn expand_pattern(pattern: &str) -> Vec<String> {
             vec![base.to_string()]
         }
     } else if directory_pattern {
-        vec![format!("{base}/**"), format!("**/{base}/**")]
+        vec![
+            base.to_string(),
+            format!("{base}/**"),
+            format!("**/{base}"),
+            format!("**/{base}/**"),
+        ]
     } else {
         vec![base.to_string(), format!("**/{base}")]
     }

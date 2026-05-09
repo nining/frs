@@ -34,6 +34,7 @@ fn receiver_applies_manifest_plan_and_delete() {
             checksum: true,
             filter: &filter,
             missing_root_is_empty: false,
+            cache: None,
         },
     )
     .unwrap();
@@ -46,6 +47,7 @@ fn receiver_applies_manifest_plan_and_delete() {
     let options = SyncOptions {
         dest_root: dest_dir.path().to_string_lossy().into_owned(),
         excludes: Vec::new(),
+        cache_db: None,
         delete: true,
         dry_run: false,
         checksum: true,

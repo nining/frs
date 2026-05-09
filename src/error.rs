@@ -16,6 +16,13 @@ pub enum FrsError {
         source: serde_json::Error,
     },
 
+    #[error("{context}: {source}")]
+    Sqlite {
+        context: String,
+        #[source]
+        source: rusqlite::Error,
+    },
+
     #[error("invalid remote destination '{0}', expected [user@]host:/path")]
     InvalidRemoteSpec(String),
 
@@ -42,6 +49,13 @@ impl FrsError {
 
     pub fn json(context: impl Into<String>, source: serde_json::Error) -> Self {
         Self::Json {
+            context: context.into(),
+            source,
+        }
+    }
+
+    pub fn sqlite(context: impl Into<String>, source: rusqlite::Error) -> Self {
+        Self::Sqlite {
             context: context.into(),
             source,
         }

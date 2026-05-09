@@ -9,6 +9,8 @@ fn entry(path: &str, kind: EntryKind, len: u64) -> ManifestEntry {
         mode: 0o644,
         mtime_sec: 10,
         mtime_nsec: 0,
+        dev: 1,
+        ino: 1,
         checksum: None,
         link_target: None,
     }
@@ -18,6 +20,7 @@ fn options(delete: bool) -> SyncOptions {
     SyncOptions {
         dest_root: "/tmp/dest".to_string(),
         excludes: Vec::new(),
+        cache_db: None,
         delete,
         dry_run: false,
         checksum: false,

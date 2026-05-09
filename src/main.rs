@@ -52,6 +52,18 @@ struct PushArgs {
     #[arg(long)]
     no_preserve_mode: bool,
 
+    /// Disable the local and remote metadata cache databases.
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Local metadata cache database path. Defaults to SOURCE/.frs-cache/frs.db.
+    #[arg(long)]
+    cache_db: Option<PathBuf>,
+
+    /// Remote metadata cache database path. Defaults to DEST/.frs-cache/frs.db.
+    #[arg(long)]
+    remote_cache_db: Option<String>,
+
     /// Add -C to the SSH invocation.
     #[arg(long)]
     ssh_compression: bool,
@@ -84,6 +96,9 @@ fn run() -> fast_remote_sync::Result<()> {
             checksum: args.checksum,
             preserve_times: !args.no_preserve_times,
             preserve_mode: !args.no_preserve_mode,
+            use_cache: !args.no_cache,
+            cache_db: args.cache_db,
+            remote_cache_db: args.remote_cache_db,
             ssh_compression: args.ssh_compression,
             ssh_args: args.ssh_args,
             remote_program: args.remote_program,

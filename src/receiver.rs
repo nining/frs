@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use filetime::{set_file_mtime, FileTime};
 
+use crate::cache::MetadataCache;
 use crate::error::{FrsError, Result};
 use crate::filter::PathFilter;
 use crate::model::{
@@ -60,6 +61,11 @@ fn run_server_inner<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
 
     let filter = PathFilter::new(&options.excludes)?;
     let dest_root = PathBuf::from(&options.dest_root);
+    let mut cache = if let Some(cache_db) = &options.cache_db {
+        Some(MetadataCache::open(PathBuf::from(cache_db))?)
+    } else {
+        None
+    };
     if !options.dry_run {
         fs::create_dir_all(&dest_root).map_err(|err| {
             FrsError::io(
@@ -69,19 +75,26 @@ fn run_server_inner<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
         })?;
     }
 
-    let dest_manifest = scan_directory(
-        &dest_root,
-        &ScanOptions {
-            checksum: options.checksum,
-            filter: &filter,
-            missing_root_is_empty: true,
-        },
-    )?;
+    let dest_manifest = {
+        let cache_ref = cache.as_ref();
+        scan_directory(
+            &dest_root,
+            &ScanOptions {
+                checksum: options.checksum,
+                filter: &filter,
+                missing_root_is_empty: true,
+                cache: cache_ref,
+            },
+        )?
+    };
+    if let Some(cache) = cache.as_mut() {
+        cache.replace_manifest(&dest_manifest)?;
+    }
     let plan = build_plan(&manifest, &dest_manifest, &options);
 
     write_frame(writer, &Frame::Plan { plan: plan.clone() })?;
 
-    let mut applier = ReceiverApplier::new(dest_root, options, plan);
+    let mut applier = ReceiverApplier::new(dest_root, options, plan, cache);
     applier.prepare()?;
 
     loop {
@@ -116,10 +129,16 @@ struct ReceiverApplier {
     received_files: BTreeSet<String>,
     stats: ApplyStats,
     temp_counter: u64,
+    cache: Option<MetadataCache>,
 }
 
 impl ReceiverApplier {
-    fn new(root: PathBuf, options: SyncOptions, plan: SyncPlan) -> Self {
+    fn new(
+        root: PathBuf,
+        options: SyncOptions,
+        plan: SyncPlan,
+        cache: Option<MetadataCache>,
+    ) -> Self {
         let expected_files = plan
             .actions
             .iter()
@@ -137,6 +156,7 @@ impl ReceiverApplier {
             received_files: BTreeSet::new(),
             stats: ApplyStats::default(),
             temp_counter: 0,
+            cache,
         }
     }
 
@@ -178,6 +198,9 @@ impl ReceiverApplier {
                         fs::remove_dir_all(&full_path).map_err(|err| {
                             FrsError::io(format!("delete directory {}", full_path.display()), err)
                         })?;
+                        if let Some(cache) = self.cache.as_mut() {
+                            cache.remove_path_tree(path)?;
+                        }
                         self.stats.deletes += 1;
                     }
                 }
@@ -186,6 +209,9 @@ impl ReceiverApplier {
                         fs::remove_file(&full_path).map_err(|err| {
                             FrsError::io(format!("delete file {}", full_path.display()), err)
                         })?;
+                        if let Some(cache) = self.cache.as_mut() {
+                            cache.remove_path_tree(path)?;
+                        }
                         self.stats.deletes += 1;
                     }
                 }
@@ -219,6 +245,9 @@ impl ReceiverApplier {
             if self.options.preserve_mode {
                 set_mode(&full_path, mode)?;
             }
+            if let Some(cache) = self.cache.as_mut() {
+                cache.record_filesystem_path(&self.root, &path, None)?;
+            }
             self.stats.dirs_ensured += 1;
         }
 
@@ -251,6 +280,9 @@ impl ReceiverApplier {
             symlink(&target, &full_path).map_err(|err| {
                 FrsError::io(format!("create symlink {}", full_path.display()), err)
             })?;
+            if let Some(cache) = self.cache.as_mut() {
+                cache.record_filesystem_path(&self.root, &path, None)?;
+            }
             self.stats.symlinks_written += 1;
         }
 
@@ -333,6 +365,9 @@ impl ReceiverApplier {
             )
         })?;
 
+        if let Some(cache) = self.cache.as_mut() {
+            cache.record_filesystem_path(&self.root, &header.path, header.checksum.clone())?;
+        }
         self.stats.files_written += 1;
         self.stats.bytes_written += header.len;
         Ok(())
