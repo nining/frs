@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{
     EntryKind, Manifest, ManifestEntry, PlanAction, PlanStats, SyncOptions, SyncPlan,
@@ -6,6 +6,7 @@ use crate::model::{
 
 pub fn build_plan(source: &Manifest, dest: &Manifest, options: &SyncOptions) -> SyncPlan {
     let dest_by_path = dest.by_path();
+    let dest_by_checksum = checksum_sources(dest);
     let source_paths: BTreeSet<&str> = source
         .entries
         .iter()
@@ -50,7 +51,19 @@ pub fn build_plan(source: &Manifest, dest: &Manifest, options: &SyncOptions) -> 
                     || dest_entry.is_some_and(|entry| entry.kind != EntryKind::File)
                     || dest_entry.is_some_and(|entry| files_differ(source_entry, entry, options))
                 {
-                    if should_delta(source_entry, dest_entry, options) {
+                    if let Some(from_path) = reusable_remote_source(source_entry, &dest_by_checksum)
+                    {
+                        actions.push(PlanAction::CopyRemote {
+                            path: source_entry.path.clone(),
+                            from_path,
+                            len: source_entry.len,
+                            mode: source_entry.mode,
+                            mtime_sec: source_entry.mtime_sec,
+                            mtime_nsec: source_entry.mtime_nsec,
+                            checksum: source_entry.checksum.clone(),
+                        });
+                        stats.remote_copies += 1;
+                    } else if should_delta(source_entry, dest_entry, options) {
                         actions.push(PlanAction::DeltaFile {
                             path: source_entry.path.clone(),
                             len: source_entry.len,
@@ -65,7 +78,9 @@ pub fn build_plan(source: &Manifest, dest: &Manifest, options: &SyncOptions) -> 
                         });
                         stats.files_to_transfer += 1;
                     }
-                    stats.bytes_to_transfer += source_entry.len;
+                    if !matches!(actions.last(), Some(PlanAction::CopyRemote { .. })) {
+                        stats.bytes_to_transfer += source_entry.len;
+                    }
                 } else {
                     stats.unchanged += 1;
                 }
@@ -100,6 +115,33 @@ pub fn build_plan(source: &Manifest, dest: &Manifest, options: &SyncOptions) -> 
     }
 
     SyncPlan { actions, stats }
+}
+
+fn checksum_sources(dest: &Manifest) -> BTreeMap<&str, &str> {
+    let mut by_checksum = BTreeMap::new();
+    for entry in &dest.entries {
+        if entry.kind == EntryKind::File {
+            if let Some(checksum) = &entry.checksum {
+                by_checksum
+                    .entry(checksum.as_str())
+                    .or_insert(entry.path.as_str());
+            }
+        }
+    }
+    by_checksum
+}
+
+fn reusable_remote_source(
+    source: &ManifestEntry,
+    dest_by_checksum: &BTreeMap<&str, &str>,
+) -> Option<String> {
+    let checksum = source.checksum.as_deref()?;
+    let from_path = dest_by_checksum.get(checksum)?;
+    if *from_path == source.path {
+        None
+    } else {
+        Some((*from_path).to_string())
+    }
 }
 
 fn should_delta(

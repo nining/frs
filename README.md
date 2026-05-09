@@ -2,15 +2,20 @@
 
 `frs` is a Rust CLI for fast, rsync-style directory pushes over SSH.
 
-It opens one SSH session, runs `frs server` on the destination host, compares source and destination manifests, then streams only the changed files requested by the receiver.
+It opens one SSH session, runs `frs server` on the destination host, compares source and destination manifests, then streams only the changed bytes requested by the receiver.
 
 ## Features
 
 - Local directory contents to remote host: `frs push ./site deploy@example.com:/srv/site`
 - Single SSH connection for the whole sync
 - Recursive directory sync
-- Size and mtime comparison by default
-- Optional BLAKE3 checksum comparison with `--checksum`
+- Default-on SQLite metadata caches on both machines
+- Parallel manifest scanning and cached BLAKE3 checksum reuse
+- Size and mtime comparison by default, with checksum verification available through `--checksum`
+- Packed small-file transfer frames
+- Adaptive zstd payload compression
+- Block-delta transfer for large changed files
+- Remote copy reuse for renamed files with matching content hashes
 - Remote delete support with `--delete`
 - Dry-run planning with `--dry-run` or `-n`
 - Exclude patterns with repeated `--exclude`
@@ -45,15 +50,25 @@ frs push ./public deploy@example.com:/srv/www
 frs push ./public deploy@example.com:/srv/www --delete
 frs push ./public deploy@example.com:/srv/www -n --delete
 frs push ./public deploy@example.com:/srv/www --exclude target/ --exclude '*.log'
-frs push ./public deploy@example.com:/srv/www --checksum --ssh-compression
+frs push ./public deploy@example.com:/srv/www --checksum --compression zstd
+frs push ./public deploy@example.com:/srv/www --delta-threshold 1048576 --delta-block-size 65536
 frs push ./public deploy@example.com:/srv/www --ssh-arg=-p --ssh-arg=2222
 ```
 
 `SOURCE` syncs the contents of the directory into the destination root, not the directory name itself.
 
+## Performance Model
+
+`frs` keeps a metadata cache in `.frs-cache/frs.db` under both the local source root and the remote destination root. The cache is automatically excluded from sync and delete decisions. Use `--no-cache` to disable it, `--cache-db` to move the local database, or `--remote-cache-db` to move the remote database.
+
+Changed files at or below `--small-file-threshold` are packed into bundle frames to reduce per-file protocol overhead. Bundled payloads use `--compression auto` by default, which skips known compressed media/archive formats and keeps the raw payload if zstd does not help.
+
+Changed files at or above `--delta-threshold` use receiver block signatures. The sender emits copy/data operations so the receiver reconstructs the new file from existing remote blocks plus literal changed bytes.
+
+When a source file has the same content hash as an existing remote file at another path, the receiver copies it locally and avoids network transfer. This makes renames and moves cheap, especially with `--delete`.
+
 ## Current Limitations
 
-- This first version transfers whole changed files. It does not yet implement rsync's rolling-block delta algorithm for small edits inside huge files.
 - Only push mode is implemented.
 - The destination host must be Unix-like for symlink and permission preservation.
 - Remote stdout is reserved for the protocol; shell startup scripts for non-interactive SSH sessions must not print banners.
@@ -65,4 +80,3 @@ cargo fmt --check
 cargo test
 cargo build --release
 ```
-

@@ -116,6 +116,15 @@ pub enum PlanAction {
         block_size: u64,
         signatures: Vec<BlockSignature>,
     },
+    CopyRemote {
+        path: String,
+        from_path: String,
+        len: u64,
+        mode: u32,
+        mtime_sec: i64,
+        mtime_nsec: u32,
+        checksum: Option<String>,
+    },
     CreateSymlink {
         path: String,
         target: String,
@@ -132,6 +141,7 @@ pub struct PlanStats {
     pub dirs_to_create: usize,
     pub files_to_transfer: usize,
     pub delta_files: usize,
+    pub remote_copies: usize,
     pub symlinks_to_create: usize,
     pub deletes: usize,
     pub bytes_to_transfer: u64,
@@ -168,6 +178,7 @@ pub struct ApplyStats {
     pub deletes: usize,
     pub bytes_written: u64,
     pub encoded_bytes_read: u64,
+    pub remote_copies: usize,
 }
 
 pub fn validate_relative_path(path: &str) -> Result<()> {

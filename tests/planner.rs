@@ -108,3 +108,35 @@ fn checksum_difference_triggers_transfer() {
     assert_eq!(plan.stats.files_to_transfer, 1);
     assert_eq!(plan.stats.unchanged, 0);
 }
+
+#[test]
+fn matching_remote_checksum_uses_remote_copy() {
+    let mut source_file = entry("renamed.bin", EntryKind::File, 42);
+    source_file.checksum = Some("same".to_string());
+    let mut dest_file = entry("old.bin", EntryKind::File, 42);
+    dest_file.checksum = Some("same".to_string());
+
+    let plan = build_plan(
+        &Manifest {
+            entries: vec![source_file],
+        },
+        &Manifest {
+            entries: vec![dest_file],
+        },
+        &options(true),
+    );
+
+    assert!(matches!(
+        plan.actions.as_slice(),
+        [
+            PlanAction::CopyRemote {
+                path,
+                from_path,
+                ..
+            },
+            PlanAction::Delete { path: delete_path, .. }
+        ] if path == "renamed.bin" && from_path == "old.bin" && delete_path == "old.bin"
+    ));
+    assert_eq!(plan.stats.remote_copies, 1);
+    assert_eq!(plan.stats.bytes_to_transfer, 0);
+}

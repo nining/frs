@@ -179,55 +179,87 @@ impl ReceiverApplier {
             return Ok(());
         }
 
-        self.apply_deletes()?;
         self.ensure_dirs()?;
+        let deferred_deletes = self.apply_deletes()?;
+        self.apply_remote_copies()?;
+        self.apply_deferred_deletes(&deferred_deletes)?;
         self.create_symlinks()?;
         Ok(())
     }
 
-    fn apply_deletes(&mut self) -> Result<()> {
+    fn apply_deletes(&mut self) -> Result<Vec<(String, EntryKind)>> {
+        let copy_sources: Vec<String> = self
+            .plan
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PlanAction::CopyRemote { from_path, .. } => Some(from_path.clone()),
+                _ => None,
+            })
+            .collect();
         let mut deletes: Vec<_> = self
             .plan
             .actions
             .iter()
             .filter_map(|action| match action {
-                PlanAction::Delete { path, entry_kind } => Some((path.as_str(), entry_kind)),
+                PlanAction::Delete { path, entry_kind } => Some((path.clone(), entry_kind.clone())),
                 _ => None,
             })
             .collect();
+        let mut deferred = Vec::new();
 
         deletes.sort_by(|left, right| {
             let left_depth = left.0.matches('/').count();
             let right_depth = right.0.matches('/').count();
             right_depth
                 .cmp(&left_depth)
-                .then_with(|| right.0.cmp(left.0))
+                .then_with(|| right.0.cmp(&left.0))
         });
 
         for (path, entry_kind) in deletes {
-            let full_path = self.destination_path(path)?;
-            match entry_kind {
-                EntryKind::Directory => {
-                    if full_path.exists() {
-                        fs::remove_dir_all(&full_path).map_err(|err| {
-                            FrsError::io(format!("delete directory {}", full_path.display()), err)
-                        })?;
-                        if let Some(cache) = self.cache.as_mut() {
-                            cache.remove_path_tree(path)?;
-                        }
-                        self.stats.deletes += 1;
+            if copy_sources
+                .iter()
+                .any(|source| source == &path || source.starts_with(&format!("{path}/")))
+            {
+                deferred.push((path, entry_kind));
+            } else {
+                self.delete_path(&path, &entry_kind)?;
+            }
+        }
+
+        Ok(deferred)
+    }
+
+    fn apply_deferred_deletes(&mut self, deletes: &[(String, EntryKind)]) -> Result<()> {
+        for (path, entry_kind) in deletes {
+            self.delete_path(path, entry_kind)?;
+        }
+        Ok(())
+    }
+
+    fn delete_path(&mut self, path: &str, entry_kind: &EntryKind) -> Result<()> {
+        let full_path = self.destination_path(path)?;
+        match entry_kind {
+            EntryKind::Directory => {
+                if full_path.exists() {
+                    fs::remove_dir_all(&full_path).map_err(|err| {
+                        FrsError::io(format!("delete directory {}", full_path.display()), err)
+                    })?;
+                    if let Some(cache) = self.cache.as_mut() {
+                        cache.remove_path_tree(path)?;
                     }
+                    self.stats.deletes += 1;
                 }
-                EntryKind::File | EntryKind::Symlink => {
-                    if fs::symlink_metadata(&full_path).is_ok() {
-                        fs::remove_file(&full_path).map_err(|err| {
-                            FrsError::io(format!("delete file {}", full_path.display()), err)
-                        })?;
-                        if let Some(cache) = self.cache.as_mut() {
-                            cache.remove_path_tree(path)?;
-                        }
-                        self.stats.deletes += 1;
+            }
+            EntryKind::File | EntryKind::Symlink => {
+                if fs::symlink_metadata(&full_path).is_ok() {
+                    fs::remove_file(&full_path).map_err(|err| {
+                        FrsError::io(format!("delete file {}", full_path.display()), err)
+                    })?;
+                    if let Some(cache) = self.cache.as_mut() {
+                        cache.remove_path_tree(path)?;
                     }
+                    self.stats.deletes += 1;
                 }
             }
         }
@@ -263,6 +295,91 @@ impl ReceiverApplier {
                 cache.record_filesystem_path(&self.root, &path, None)?;
             }
             self.stats.dirs_ensured += 1;
+        }
+
+        Ok(())
+    }
+
+    fn apply_remote_copies(&mut self) -> Result<()> {
+        let copies: Vec<_> = self
+            .plan
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PlanAction::CopyRemote {
+                    path,
+                    from_path,
+                    len,
+                    mode,
+                    mtime_sec,
+                    mtime_nsec,
+                    checksum,
+                } => Some((
+                    path.clone(),
+                    from_path.clone(),
+                    *len,
+                    *mode,
+                    *mtime_sec,
+                    *mtime_nsec,
+                    checksum.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+
+        for (path, from_path, len, mode, mtime_sec, mtime_nsec, checksum) in copies {
+            validate_relative_path(&path)?;
+            validate_relative_path(&from_path)?;
+            let source_path = self.destination_path(&from_path)?;
+            let dest_path = self.destination_path(&path)?;
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    FrsError::io(format!("create parent {}", parent.display()), err)
+                })?;
+            }
+
+            let temp_path = self.next_temp_path(&dest_path);
+            let copied = fs::copy(&source_path, &temp_path).map_err(|err| {
+                FrsError::io(
+                    format!("copy {} to {}", source_path.display(), temp_path.display()),
+                    err,
+                )
+            })?;
+            if copied != len {
+                let _ = fs::remove_file(&temp_path);
+                return Err(FrsError::Protocol(format!(
+                    "remote copy {} wrote {copied} bytes, expected {len}",
+                    path
+                )));
+            }
+            if let Some(expected) = &checksum {
+                let actual = hash_file(&temp_path)?;
+                if &actual != expected {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(FrsError::Protocol(format!(
+                        "checksum mismatch for remote copy {}: expected {expected}, got {actual}",
+                        path
+                    )));
+                }
+            }
+            if self.options.preserve_mode {
+                set_mode(&temp_path, mode)?;
+            }
+            if self.options.preserve_times {
+                set_mtime(&temp_path, mtime_sec, mtime_nsec)?;
+            }
+            fs::rename(&temp_path, &dest_path).map_err(|err| {
+                FrsError::io(
+                    format!("rename {} to {}", temp_path.display(), dest_path.display()),
+                    err,
+                )
+            })?;
+            if let Some(cache) = self.cache.as_mut() {
+                cache.record_filesystem_path(&self.root, &path, checksum)?;
+            }
+            self.stats.remote_copies += 1;
+            self.stats.files_written += 1;
+            self.stats.bytes_written += len;
         }
 
         Ok(())

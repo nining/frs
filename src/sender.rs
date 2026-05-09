@@ -214,8 +214,9 @@ pub fn push(config: PushConfig) -> Result<()> {
     }
 
     eprintln!(
-        "applied: {} file(s), {} dir(s), {} symlink(s), {} delete(s), {} byte(s), {} encoded byte(s)",
+        "applied: {} file(s), {} remote copy file(s), {} dir(s), {} symlink(s), {} delete(s), {} byte(s), {} encoded byte(s)",
         stats.files_written,
+        stats.remote_copies,
         stats.dirs_ensured,
         stats.symlinks_written,
         stats.deletes,
@@ -377,9 +378,10 @@ fn send_delta<W: Write>(
 fn print_plan(stats: &crate::model::PlanStats, dry_run: bool) {
     let prefix = if dry_run { "dry-run plan" } else { "plan" };
     eprintln!(
-        "{prefix}: {} file(s), {} delta file(s), {} byte(s), {} dir(s), {} symlink(s), {} delete(s), {} unchanged",
+        "{prefix}: {} file(s), {} delta file(s), {} remote copy file(s), {} byte(s), {} dir(s), {} symlink(s), {} delete(s), {} unchanged",
         stats.files_to_transfer,
         stats.delta_files,
+        stats.remote_copies,
         stats.bytes_to_transfer,
         stats.dirs_to_create,
         stats.symlinks_to_create,

@@ -342,6 +342,83 @@ fn receiver_reconstructs_delta_file() {
     );
 }
 
+#[test]
+fn receiver_copies_renamed_remote_file_before_delete() {
+    let source_dir = tempdir().unwrap();
+    let dest_dir = tempdir().unwrap();
+    let payload = b"same content for rename reuse";
+    fs::write(source_dir.path().join("new-name.txt"), payload).unwrap();
+    fs::write(dest_dir.path().join("old-name.txt"), payload).unwrap();
+
+    let filter = PathFilter::new(&[]).unwrap();
+    let manifest = scan_directory(
+        source_dir.path(),
+        &ScanOptions {
+            checksum: true,
+            filter: &filter,
+            missing_root_is_empty: false,
+            cache: None,
+        },
+    )
+    .unwrap();
+    let options = SyncOptions {
+        dest_root: dest_dir.path().to_string_lossy().into_owned(),
+        excludes: Vec::new(),
+        cache_db: None,
+        delete: true,
+        dry_run: false,
+        checksum: true,
+        preserve_times: true,
+        preserve_mode: true,
+        small_file_threshold: 64 * 1024,
+        compression: CompressionMode::Auto,
+        delta_threshold: 1024,
+        delta_block_size: 256,
+    };
+
+    let (client_to_server, server_input) = UnixStream::pair().unwrap();
+    let (server_output, client_from_server) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        run_server_with_io(BufReader::new(server_input), BufWriter::new(server_output))
+    });
+
+    let mut writer = BufWriter::new(client_to_server);
+    let mut reader = BufReader::new(client_from_server);
+    write_frame(
+        &mut writer,
+        &Frame::Init {
+            version: PROTOCOL_VERSION,
+            options,
+            manifest,
+        },
+    )
+    .unwrap();
+
+    match read_frame(&mut reader).unwrap() {
+        Frame::Plan { plan } => {
+            assert_eq!(plan.stats.remote_copies, 1);
+            assert_eq!(plan.stats.deletes, 1);
+        }
+        other => panic!("expected plan, got {other:?}"),
+    }
+    write_frame(&mut writer, &Frame::End).unwrap();
+
+    match read_frame(&mut reader).unwrap() {
+        Frame::Done { stats } => {
+            assert_eq!(stats.remote_copies, 1);
+            assert_eq!(stats.deletes, 1);
+            assert_eq!(stats.encoded_bytes_read, 0);
+        }
+        other => panic!("expected done, got {other:?}"),
+    }
+    server.join().unwrap().unwrap();
+    assert_eq!(
+        fs::read(dest_dir.path().join("new-name.txt")).unwrap(),
+        payload
+    );
+    assert!(!dest_dir.path().join("old-name.txt").exists());
+}
+
 fn send_file<W: Write>(
     source_root: &std::path::Path,
     writer: &mut W,
