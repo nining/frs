@@ -52,6 +52,7 @@ frs push ./public deploy@example.com:/srv/www -n --delete
 frs push ./public deploy@example.com:/srv/www --exclude target/ --exclude '*.log'
 frs push ./public deploy@example.com:/srv/www --checksum --compression zstd
 frs push ./public deploy@example.com:/srv/www --delta-threshold 1048576 --delta-block-size 65536
+frs push ./public deploy@example.com:/srv/www --ssh-control-path "$HOME/.ssh/frs-%r@%h:%p" --ssh-control-persist 5m
 frs push ./public deploy@example.com:/srv/www --ssh-arg=-p --ssh-arg=2222
 ```
 
@@ -66,6 +67,12 @@ Changed files at or below `--small-file-threshold` are packed into bundle frames
 Changed files at or above `--delta-threshold` use receiver block signatures. The sender emits copy/data operations so the receiver reconstructs the new file from existing remote blocks plus literal changed bytes.
 
 When a source file has the same content hash as an existing remote file at another path, the receiver copies it locally and avoids network transfer. This makes renames and moves cheap, especially with `--delete`.
+
+`--transfer-window` controls how many prepared transfer frames can be buffered ahead of the SSH writer. Increasing it can help when compression or delta generation is CPU-heavy, at the cost of memory.
+
+Use `--ssh-control-path` with `--ssh-control-persist` for frequent small syncs. This enables SSH ControlMaster reuse without spelling out raw `ssh -o` arguments.
+
+See [docs/benchmarking.md](docs/benchmarking.md) for repeatable performance profiles.
 
 ## Current Limitations
 
