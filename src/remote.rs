@@ -3,6 +3,12 @@ use std::process::{Child, Command, Stdio};
 use crate::error::{FrsError, Result};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SshControl {
+    pub path: String,
+    pub persist: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemoteSpec {
     pub host: String,
     pub path: String,
@@ -48,6 +54,7 @@ pub fn spawn_server(
     remote_program: &str,
     ssh_args: &[String],
     ssh_compression: bool,
+    ssh_control: Option<&SshControl>,
 ) -> Result<Child> {
     if remote_program.trim().is_empty() {
         return Err(FrsError::RemoteProcess(
@@ -56,9 +63,7 @@ pub fn spawn_server(
     }
 
     let mut command = Command::new("ssh");
-    if ssh_compression {
-        command.arg("-C");
-    }
+    command.args(ssh_performance_args(ssh_compression, ssh_control)?);
     command.args(ssh_args);
     command
         .arg(&remote.host)
@@ -73,9 +78,40 @@ pub fn spawn_server(
         .map_err(|err| FrsError::io(format!("spawn ssh to {}", remote.host), err))
 }
 
+fn ssh_performance_args(
+    ssh_compression: bool,
+    ssh_control: Option<&SshControl>,
+) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    if ssh_compression {
+        args.push("-C".to_string());
+    }
+    if let Some(control) = ssh_control {
+        if control.path.trim().is_empty() {
+            return Err(FrsError::RemoteProcess(
+                "ssh control path cannot be empty".to_string(),
+            ));
+        }
+        if control.persist.trim().is_empty() {
+            return Err(FrsError::RemoteProcess(
+                "ssh control persist cannot be empty".to_string(),
+            ));
+        }
+        args.extend([
+            "-o".to_string(),
+            "ControlMaster=auto".to_string(),
+            "-o".to_string(),
+            format!("ControlPersist={}", control.persist),
+            "-S".to_string(),
+            control.path.clone(),
+        ]);
+    }
+    Ok(args)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::RemoteSpec;
+    use super::{ssh_performance_args, RemoteSpec, SshControl};
 
     #[test]
     fn parses_standard_remote() {
@@ -94,5 +130,42 @@ mod tests {
     #[test]
     fn rejects_missing_path() {
         assert!(RemoteSpec::parse("example.com:").is_err());
+    }
+
+    #[test]
+    fn builds_controlmaster_args() {
+        let args = ssh_performance_args(
+            true,
+            Some(&SshControl {
+                path: "~/.ssh/frs-%r@%h:%p".to_string(),
+                persist: "5m".to_string(),
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            args,
+            vec![
+                "-C",
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                "ControlPersist=5m",
+                "-S",
+                "~/.ssh/frs-%r@%h:%p"
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_empty_control_path() {
+        assert!(ssh_performance_args(
+            false,
+            Some(&SshControl {
+                path: " ".to_string(),
+                persist: "60s".to_string(),
+            }),
+        )
+        .is_err());
     }
 }

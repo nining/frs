@@ -89,6 +89,14 @@ struct PushArgs {
     #[arg(long)]
     ssh_compression: bool,
 
+    /// SSH ControlMaster socket path for connection reuse.
+    #[arg(long)]
+    ssh_control_path: Option<String>,
+
+    /// SSH ControlPersist duration used with --ssh-control-path.
+    #[arg(long, default_value = "60s")]
+    ssh_control_persist: String,
+
     /// Extra argument passed directly to ssh. Repeat for multiple arguments.
     #[arg(long = "ssh-arg")]
     ssh_args: Vec<String>,
@@ -126,6 +134,8 @@ fn run() -> fast_remote_sync::Result<()> {
             delta_block_size: args.delta_block_size,
             transfer_window: args.transfer_window,
             ssh_compression: args.ssh_compression,
+            ssh_control_path: args.ssh_control_path,
+            ssh_control_persist: args.ssh_control_persist,
             ssh_args: args.ssh_args,
             remote_program: args.remote_program,
         }),

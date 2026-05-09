@@ -14,7 +14,7 @@ use crate::model::{
     CACHE_DIR_NAME, PROTOCOL_VERSION,
 };
 use crate::protocol::{read_frame, write_frame, Frame};
-use crate::remote::{spawn_server, RemoteSpec};
+use crate::remote::{spawn_server, RemoteSpec, SshControl};
 use crate::scan::{scan_directory, ScanOptions};
 use crate::transfer::encode_payload;
 
@@ -37,6 +37,8 @@ pub struct PushConfig {
     pub delta_block_size: u64,
     pub transfer_window: usize,
     pub ssh_compression: bool,
+    pub ssh_control_path: Option<String>,
+    pub ssh_control_persist: String,
     pub ssh_args: Vec<String>,
     pub remote_program: String,
 }
@@ -101,11 +103,16 @@ pub fn push(config: PushConfig) -> Result<()> {
         delta_block_size: config.delta_block_size,
     };
 
+    let ssh_control = config.ssh_control_path.as_ref().map(|path| SshControl {
+        path: path.clone(),
+        persist: config.ssh_control_persist.clone(),
+    });
     let mut child = spawn_server(
         &remote,
         &config.remote_program,
         &config.ssh_args,
         config.ssh_compression,
+        ssh_control.as_ref(),
     )?;
     let child_stdin = child
         .stdin
