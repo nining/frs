@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use filetime::{set_file_mtime, FileTime};
 
 use crate::cache::MetadataCache;
+use crate::delta::{apply_delta, build_signatures};
 use crate::error::{FrsError, Result};
 use crate::filter::PathFilter;
 use crate::model::{
@@ -91,7 +92,8 @@ fn run_server_inner<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
     if let Some(cache) = cache.as_mut() {
         cache.replace_manifest(&dest_manifest)?;
     }
-    let plan = build_plan(&manifest, &dest_manifest, &options);
+    let mut plan = build_plan(&manifest, &dest_manifest, &options);
+    populate_delta_signatures(&mut plan, &dest_root)?;
 
     write_frame(writer, &Frame::Plan { plan: plan.clone() })?;
 
@@ -105,6 +107,13 @@ fn run_server_inner<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
             }
             Frame::Bundle { files } => {
                 applier.receive_bundle(reader, &files)?;
+            }
+            Frame::Delta {
+                header,
+                base_path,
+                ops,
+            } => {
+                applier.receive_delta(reader, &header, &base_path, &ops)?;
             }
             Frame::End => {
                 let stats = applier.finish()?;
@@ -148,6 +157,7 @@ impl ReceiverApplier {
             .iter()
             .filter_map(|action| match action {
                 PlanAction::TransferFile { path, .. } => Some(path.clone()),
+                PlanAction::DeltaFile { path, .. } => Some(path.clone()),
                 _ => None,
             })
             .collect();
@@ -438,6 +448,77 @@ impl ReceiverApplier {
         Ok(())
     }
 
+    fn receive_delta<R: Read>(
+        &mut self,
+        reader: &mut R,
+        header: &TransferHeader,
+        base_path: &str,
+        ops: &[crate::model::DeltaOp],
+    ) -> Result<()> {
+        self.claim_file(header)?;
+        validate_relative_path(base_path)?;
+
+        let dest_path = self.destination_path(&header.path)?;
+        let base_full_path = self.destination_path(base_path)?;
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| FrsError::io(format!("create parent {}", parent.display()), err))?;
+        }
+
+        let temp_path = self.next_temp_path(&dest_path);
+        let mut temp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|err| {
+                FrsError::io(format!("create temp file {}", temp_path.display()), err)
+            })?;
+        let (decoded, encoded) = apply_delta(reader, &base_full_path, &mut temp_file, ops)?;
+        if decoded != header.len {
+            return Err(FrsError::Protocol(format!(
+                "delta reconstructed {} bytes for {}, expected {}",
+                decoded, header.path, header.len
+            )));
+        }
+        temp_file
+            .sync_all()
+            .map_err(|err| FrsError::io(format!("sync temp file {}", temp_path.display()), err))?;
+        drop(temp_file);
+
+        if let Some(expected) = &header.checksum {
+            let actual = hash_file(&temp_path)?;
+            if &actual != expected {
+                let _ = fs::remove_file(&temp_path);
+                return Err(FrsError::Protocol(format!(
+                    "checksum mismatch for {}: expected {expected}, got {actual}",
+                    header.path
+                )));
+            }
+        }
+
+        if self.options.preserve_mode {
+            set_mode(&temp_path, header.mode)?;
+        }
+        if self.options.preserve_times {
+            set_mtime(&temp_path, header.mtime_sec, header.mtime_nsec)?;
+        }
+
+        fs::rename(&temp_path, &dest_path).map_err(|err| {
+            FrsError::io(
+                format!("rename {} to {}", temp_path.display(), dest_path.display()),
+                err,
+            )
+        })?;
+
+        if let Some(cache) = self.cache.as_mut() {
+            cache.record_filesystem_path(&self.root, &header.path, header.checksum.clone())?;
+        }
+        self.stats.encoded_bytes_read += encoded;
+        self.stats.files_written += 1;
+        self.stats.bytes_written += header.len;
+        Ok(())
+    }
+
     fn claim_file(&mut self, header: &TransferHeader) -> Result<()> {
         validate_relative_path(&header.path)?;
 
@@ -541,4 +622,20 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
 fn set_mtime(path: &Path, sec: i64, nsec: u32) -> Result<()> {
     set_file_mtime(path, FileTime::from_unix_time(sec, nsec))
         .map_err(|err| FrsError::io(format!("set mtime on {}", path.display()), err))
+}
+
+fn populate_delta_signatures(plan: &mut SyncPlan, root: &Path) -> Result<()> {
+    for action in &mut plan.actions {
+        if let PlanAction::DeltaFile {
+            path,
+            block_size,
+            signatures,
+            ..
+        } = action
+        {
+            validate_relative_path(path)?;
+            *signatures = build_signatures(&root.join(path), *block_size)?;
+        }
+    }
+    Ok(())
 }

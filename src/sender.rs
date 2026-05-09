@@ -4,6 +4,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::cache::MetadataCache;
+use crate::delta::build_delta;
 use crate::error::{FrsError, Result};
 use crate::filter::PathFilter;
 use crate::model::{
@@ -30,6 +31,8 @@ pub struct PushConfig {
     pub remote_cache_db: Option<String>,
     pub small_file_threshold: u64,
     pub compression: CompressionMode,
+    pub delta_threshold: u64,
+    pub delta_block_size: u64,
     pub ssh_compression: bool,
     pub ssh_args: Vec<String>,
     pub remote_program: String,
@@ -91,6 +94,8 @@ pub fn push(config: PushConfig) -> Result<()> {
         preserve_mode: config.preserve_mode,
         small_file_threshold: config.small_file_threshold,
         compression: config.compression.clone(),
+        delta_threshold: config.delta_threshold,
+        delta_block_size: config.delta_block_size,
     };
 
     let mut child = spawn_server(
@@ -153,6 +158,29 @@ pub fn push(config: PushConfig) -> Result<()> {
                     }
                     send_file(&source_root, &mut writer, entry)?;
                 }
+            }
+            if let PlanAction::DeltaFile {
+                path,
+                block_size,
+                signatures,
+                ..
+            } = action
+            {
+                if !bundle.is_empty() {
+                    send_bundle(&source_root, &mut writer, &bundle, &config.compression)?;
+                    bundle.clear();
+                }
+                let entry = source_entries.get(path.as_str()).ok_or_else(|| {
+                    FrsError::Protocol(format!("receiver requested unknown delta file {path}"))
+                })?;
+                send_delta(
+                    &source_root,
+                    &mut writer,
+                    entry,
+                    *block_size,
+                    signatures,
+                    &config.compression,
+                )?;
             }
         }
         if !bundle.is_empty() {
@@ -307,11 +335,51 @@ fn send_file<W: Write>(source_root: &Path, writer: &mut W, entry: &ManifestEntry
     Ok(())
 }
 
+fn send_delta<W: Write>(
+    source_root: &Path,
+    writer: &mut W,
+    entry: &ManifestEntry,
+    block_size: u64,
+    signatures: &[crate::model::BlockSignature],
+    compression: &CompressionMode,
+) -> Result<()> {
+    if entry.kind != EntryKind::File {
+        return Err(FrsError::Protocol(format!(
+            "cannot delta non-file entry {}",
+            entry.path
+        )));
+    }
+    let path = source_root.join(&entry.path);
+    let delta = build_delta(&path, block_size, signatures, compression)?;
+    write_frame(
+        writer,
+        &Frame::Delta {
+            header: TransferHeader {
+                path: entry.path.clone(),
+                len: entry.len,
+                mode: entry.mode,
+                mtime_sec: entry.mtime_sec,
+                mtime_nsec: entry.mtime_nsec,
+                checksum: entry.checksum.clone(),
+            },
+            base_path: entry.path.clone(),
+            ops: delta.ops,
+        },
+    )?;
+    for segment in delta.data_segments {
+        writer
+            .write_all(&segment)
+            .map_err(|err| FrsError::io(format!("send delta {}", entry.path), err))?;
+    }
+    Ok(())
+}
+
 fn print_plan(stats: &crate::model::PlanStats, dry_run: bool) {
     let prefix = if dry_run { "dry-run plan" } else { "plan" };
     eprintln!(
-        "{prefix}: {} file(s), {} byte(s), {} dir(s), {} symlink(s), {} delete(s), {} unchanged",
+        "{prefix}: {} file(s), {} delta file(s), {} byte(s), {} dir(s), {} symlink(s), {} delete(s), {} unchanged",
         stats.files_to_transfer,
+        stats.delta_files,
         stats.bytes_to_transfer,
         stats.dirs_to_create,
         stats.symlinks_to_create,

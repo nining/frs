@@ -30,6 +30,8 @@ fn options(delete: bool) -> SyncOptions {
         preserve_mode: true,
         small_file_threshold: 64 * 1024,
         compression: CompressionMode::Auto,
+        delta_threshold: 1024 * 1024,
+        delta_block_size: 64 * 1024,
     }
 }
 
@@ -54,6 +56,33 @@ fn plans_transfers_and_deletes() {
     }));
     assert_eq!(plan.stats.files_to_transfer, 1);
     assert_eq!(plan.stats.deletes, 1);
+}
+
+#[test]
+fn large_changed_files_use_delta_plan() {
+    let mut source_file = entry("large.bin", EntryKind::File, 2 * 1024 * 1024);
+    source_file.checksum = Some("source".to_string());
+    let mut dest_file = entry("large.bin", EntryKind::File, 2 * 1024 * 1024);
+    dest_file.checksum = Some("dest".to_string());
+
+    let mut sync_options = options(false);
+    sync_options.checksum = true;
+
+    let plan = build_plan(
+        &Manifest {
+            entries: vec![source_file],
+        },
+        &Manifest {
+            entries: vec![dest_file],
+        },
+        &sync_options,
+    );
+
+    assert!(matches!(
+        plan.actions.as_slice(),
+        [PlanAction::DeltaFile { path, .. }] if path == "large.bin"
+    ));
+    assert_eq!(plan.stats.delta_files, 1);
 }
 
 #[test]

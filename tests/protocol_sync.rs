@@ -7,6 +7,7 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::thread;
 
+use fast_remote_sync::delta::build_delta;
 use fast_remote_sync::filter::PathFilter;
 use fast_remote_sync::model::{
     BundleFile, CompressionMode, EntryKind, ManifestEntry, PlanAction, SyncOptions, TransferHeader,
@@ -57,6 +58,8 @@ fn receiver_applies_manifest_plan_and_delete() {
         preserve_mode: true,
         small_file_threshold: 64 * 1024,
         compression: CompressionMode::Auto,
+        delta_threshold: 1024 * 1024,
+        delta_block_size: 64 * 1024,
     };
 
     let (client_to_server, server_input) = UnixStream::pair().unwrap();
@@ -157,6 +160,8 @@ fn receiver_applies_compressed_bundle() {
         preserve_mode: true,
         small_file_threshold: 64 * 1024,
         compression: CompressionMode::Zstd,
+        delta_threshold: 1024 * 1024,
+        delta_block_size: 64 * 1024,
     };
 
     let (client_to_server, server_input) = UnixStream::pair().unwrap();
@@ -221,6 +226,119 @@ fn receiver_applies_compressed_bundle() {
     assert_eq!(
         fs::read(dest_dir.path().join("small.txt")).unwrap(),
         payload
+    );
+}
+
+#[test]
+fn receiver_reconstructs_delta_file() {
+    let source_dir = tempdir().unwrap();
+    let dest_dir = tempdir().unwrap();
+    let dest_bytes = b"0123456789abcdef".repeat(512);
+    let mut source_bytes = dest_bytes.clone();
+    source_bytes[1024..1032].copy_from_slice(b"CHANGED!");
+    fs::write(dest_dir.path().join("large.bin"), &dest_bytes).unwrap();
+    fs::write(source_dir.path().join("large.bin"), &source_bytes).unwrap();
+
+    let filter = PathFilter::new(&[]).unwrap();
+    let manifest = scan_directory(
+        source_dir.path(),
+        &ScanOptions {
+            checksum: true,
+            filter: &filter,
+            missing_root_is_empty: false,
+            cache: None,
+        },
+    )
+    .unwrap();
+    let entry = manifest.entries[0].clone();
+    let options = SyncOptions {
+        dest_root: dest_dir.path().to_string_lossy().into_owned(),
+        excludes: Vec::new(),
+        cache_db: None,
+        delete: false,
+        dry_run: false,
+        checksum: true,
+        preserve_times: true,
+        preserve_mode: true,
+        small_file_threshold: 64,
+        compression: CompressionMode::Auto,
+        delta_threshold: 1024,
+        delta_block_size: 256,
+    };
+
+    let (client_to_server, server_input) = UnixStream::pair().unwrap();
+    let (server_output, client_from_server) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        run_server_with_io(BufReader::new(server_input), BufWriter::new(server_output))
+    });
+
+    let mut writer = BufWriter::new(client_to_server);
+    let mut reader = BufReader::new(client_from_server);
+    write_frame(
+        &mut writer,
+        &Frame::Init {
+            version: PROTOCOL_VERSION,
+            options,
+            manifest,
+        },
+    )
+    .unwrap();
+
+    let (block_size, signatures) = match read_frame(&mut reader).unwrap() {
+        Frame::Plan { plan } => match &plan.actions[0] {
+            PlanAction::DeltaFile {
+                block_size,
+                signatures,
+                ..
+            } => (*block_size, signatures.clone()),
+            other => panic!("expected delta action, got {other:?}"),
+        },
+        other => panic!("expected plan, got {other:?}"),
+    };
+    let delta = build_delta(
+        &source_dir.path().join("large.bin"),
+        block_size,
+        &signatures,
+        &CompressionMode::Auto,
+    )
+    .unwrap();
+    assert!(delta
+        .ops
+        .iter()
+        .any(|op| matches!(op, fast_remote_sync::model::DeltaOp::Copy { .. })));
+
+    write_frame(
+        &mut writer,
+        &Frame::Delta {
+            header: TransferHeader {
+                path: entry.path,
+                len: entry.len,
+                mode: entry.mode,
+                mtime_sec: entry.mtime_sec,
+                mtime_nsec: entry.mtime_nsec,
+                checksum: entry.checksum,
+            },
+            base_path: "large.bin".to_string(),
+            ops: delta.ops,
+        },
+    )
+    .unwrap();
+    for segment in delta.data_segments {
+        writer.write_all(&segment).unwrap();
+    }
+    write_frame(&mut writer, &Frame::End).unwrap();
+
+    match read_frame(&mut reader).unwrap() {
+        Frame::Done { stats } => {
+            assert_eq!(stats.files_written, 1);
+            assert!(stats.encoded_bytes_read < stats.bytes_written);
+        }
+        other => panic!("expected done, got {other:?}"),
+    }
+    server.join().unwrap().unwrap();
+    assert_eq!(
+        fs::read(dest_dir.path().join("large.bin")).unwrap(),
+        source_bytes
     );
 }
 

@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod delta;
 pub mod error;
 pub mod filter;
 pub mod model;

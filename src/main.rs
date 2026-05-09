@@ -73,6 +73,14 @@ struct PushArgs {
     #[arg(long, value_enum, default_value_t = CompressionArg::Auto)]
     compression: CompressionArg,
 
+    /// Minimum changed file size eligible for block-delta transfer. Use 0 to disable.
+    #[arg(long, default_value_t = 1024 * 1024)]
+    delta_threshold: u64,
+
+    /// Block size for receiver signatures used by large-file delta transfer.
+    #[arg(long, default_value_t = 64 * 1024)]
+    delta_block_size: u64,
+
     /// Add -C to the SSH invocation.
     #[arg(long)]
     ssh_compression: bool,
@@ -110,6 +118,8 @@ fn run() -> fast_remote_sync::Result<()> {
             remote_cache_db: args.remote_cache_db,
             small_file_threshold: args.small_file_threshold,
             compression: args.compression.into(),
+            delta_threshold: args.delta_threshold,
+            delta_block_size: args.delta_block_size,
             ssh_compression: args.ssh_compression,
             ssh_args: args.ssh_args,
             remote_program: args.remote_program,

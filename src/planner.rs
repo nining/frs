@@ -50,11 +50,21 @@ pub fn build_plan(source: &Manifest, dest: &Manifest, options: &SyncOptions) -> 
                     || dest_entry.is_some_and(|entry| entry.kind != EntryKind::File)
                     || dest_entry.is_some_and(|entry| files_differ(source_entry, entry, options))
                 {
-                    actions.push(PlanAction::TransferFile {
-                        path: source_entry.path.clone(),
-                        len: source_entry.len,
-                    });
-                    stats.files_to_transfer += 1;
+                    if should_delta(source_entry, dest_entry, options) {
+                        actions.push(PlanAction::DeltaFile {
+                            path: source_entry.path.clone(),
+                            len: source_entry.len,
+                            block_size: options.delta_block_size,
+                            signatures: Vec::new(),
+                        });
+                        stats.delta_files += 1;
+                    } else {
+                        actions.push(PlanAction::TransferFile {
+                            path: source_entry.path.clone(),
+                            len: source_entry.len,
+                        });
+                        stats.files_to_transfer += 1;
+                    }
                     stats.bytes_to_transfer += source_entry.len;
                 } else {
                     stats.unchanged += 1;
@@ -90,6 +100,16 @@ pub fn build_plan(source: &Manifest, dest: &Manifest, options: &SyncOptions) -> 
     }
 
     SyncPlan { actions, stats }
+}
+
+fn should_delta(
+    source: &ManifestEntry,
+    dest: Option<&ManifestEntry>,
+    options: &SyncOptions,
+) -> bool {
+    options.delta_threshold > 0
+        && source.len >= options.delta_threshold
+        && dest.is_some_and(|entry| entry.kind == EntryKind::File && entry.len > 0)
 }
 
 fn directory_needs_action(dest: Option<&ManifestEntry>, options: &SyncOptions) -> bool {

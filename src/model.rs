@@ -71,6 +71,30 @@ pub struct SyncOptions {
     pub preserve_mode: bool,
     pub small_file_threshold: u64,
     pub compression: CompressionMode,
+    pub delta_threshold: u64,
+    pub delta_block_size: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BlockSignature {
+    pub offset: u64,
+    pub len: u64,
+    pub weak: u32,
+    pub strong: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeltaOp {
+    Copy {
+        offset: u64,
+        len: u64,
+    },
+    Data {
+        len: u64,
+        encoded_len: u64,
+        encoding: PayloadEncoding,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -85,6 +109,12 @@ pub enum PlanAction {
     TransferFile {
         path: String,
         len: u64,
+    },
+    DeltaFile {
+        path: String,
+        len: u64,
+        block_size: u64,
+        signatures: Vec<BlockSignature>,
     },
     CreateSymlink {
         path: String,
@@ -101,6 +131,7 @@ pub struct PlanStats {
     pub unchanged: usize,
     pub dirs_to_create: usize,
     pub files_to_transfer: usize,
+    pub delta_files: usize,
     pub symlinks_to_create: usize,
     pub deletes: usize,
     pub bytes_to_transfer: u64,
