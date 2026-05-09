@@ -85,6 +85,10 @@ struct PushArgs {
     #[arg(long, default_value_t = 4)]
     transfer_window: usize,
 
+    /// Number of worker threads used to prepare transfer frames.
+    #[arg(long, default_value_t = 2)]
+    transfer_workers: usize,
+
     /// Add -C to the SSH invocation.
     #[arg(long)]
     ssh_compression: bool,
@@ -133,6 +137,7 @@ fn run() -> fast_remote_sync::Result<()> {
             delta_threshold: args.delta_threshold,
             delta_block_size: args.delta_block_size,
             transfer_window: args.transfer_window,
+            transfer_workers: args.transfer_workers,
             ssh_compression: args.ssh_compression,
             ssh_control_path: args.ssh_control_path,
             ssh_control_persist: args.ssh_control_persist,

@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::cache::MetadataCache;
@@ -36,6 +37,7 @@ pub struct PushConfig {
     pub delta_threshold: u64,
     pub delta_block_size: u64,
     pub transfer_window: usize,
+    pub transfer_workers: usize,
     pub ssh_compression: bool,
     pub ssh_control_path: Option<String>,
     pub ssh_control_persist: String,
@@ -214,13 +216,20 @@ fn send_transfer_plan<W: Write>(
         jobs,
         config.compression.clone(),
         config.transfer_window,
+        config.transfer_workers,
     );
 
+    let mut next_index = 0_usize;
+    let mut pending = BTreeMap::new();
     for _ in 0..producer.job_count {
-        let prepared = receiver
+        let (index, prepared) = receiver
             .recv()
             .map_err(|err| FrsError::Protocol(format!("transfer producer stopped: {err}")))??;
-        write_prepared_transfer(source_root, writer, prepared)?;
+        pending.insert(index, prepared);
+        while let Some(prepared) = pending.remove(&next_index) {
+            write_prepared_transfer(source_root, writer, prepared)?;
+            next_index += 1;
+        }
     }
 
     producer.join()?;
@@ -229,14 +238,17 @@ fn send_transfer_plan<W: Write>(
 
 struct TransferProducer {
     job_count: usize,
-    handle: thread::JoinHandle<Result<()>>,
+    handles: Vec<thread::JoinHandle<()>>,
 }
 
 impl TransferProducer {
     fn join(self) -> Result<()> {
-        self.handle
-            .join()
-            .map_err(|_| FrsError::Protocol("transfer producer panicked".to_string()))?
+        for handle in self.handles {
+            handle
+                .join()
+                .map_err(|_| FrsError::Protocol("transfer worker panicked".to_string()))?;
+        }
+        Ok(())
     }
 }
 
@@ -272,23 +284,47 @@ fn spawn_transfer_preparer(
     jobs: Vec<TransferJob>,
     compression: CompressionMode,
     transfer_window: usize,
-) -> (Receiver<Result<PreparedTransfer>>, TransferProducer) {
+    transfer_workers: usize,
+) -> (
+    Receiver<Result<(usize, PreparedTransfer)>>,
+    TransferProducer,
+) {
     let window = transfer_window.max(1);
     let (sender, receiver) = mpsc::sync_channel(window);
-    let handle = thread::spawn(move || {
-        for job in jobs {
-            let prepared = prepare_transfer_job(&source_root, job, &compression);
+    let queue = Arc::new(Mutex::new(
+        jobs.into_iter().enumerate().collect::<VecDeque<_>>(),
+    ));
+    let worker_count = transfer_workers.max(1).min(job_count.max(1));
+    let mut handles = Vec::with_capacity(worker_count);
+
+    for _ in 0..worker_count {
+        let sender = sender.clone();
+        let queue = Arc::clone(&queue);
+        let source_root = source_root.clone();
+        let compression = compression.clone();
+        handles.push(thread::spawn(move || loop {
+            let next = {
+                let mut queue = queue.lock().expect("transfer queue poisoned");
+                queue.pop_front()
+            };
+            let Some((index, job)) = next else {
+                return;
+            };
+
+            let prepared = prepare_transfer_job(&source_root, job, &compression)
+                .map(|prepared| (index, prepared));
             let should_stop = prepared.is_err();
             if sender.send(prepared).is_err() {
-                return Ok(());
+                return;
             }
             if should_stop {
-                return Ok(());
+                return;
             }
-        }
-        Ok(())
-    });
-    (receiver, TransferProducer { job_count, handle })
+        }));
+    }
+    drop(sender);
+
+    (receiver, TransferProducer { job_count, handles })
 }
 
 fn build_transfer_jobs(
@@ -580,6 +616,34 @@ mod tests {
         assert!(
             matches!(jobs.as_slice(), [TransferJob::Bundle(files), TransferJob::File(file)] if files.len() == 1 && file.path == "large.bin")
         );
+    }
+
+    #[test]
+    fn transfer_preparer_preserves_job_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
+        let jobs = vec![
+            TransferJob::File(entry("a.txt", 1)),
+            TransferJob::File(entry("b.txt", 1)),
+        ];
+
+        let (receiver, producer) = super::spawn_transfer_preparer(
+            dir.path().to_path_buf(),
+            jobs.len(),
+            jobs,
+            crate::model::CompressionMode::Off,
+            2,
+            2,
+        );
+        let mut indexes = Vec::new();
+        for _ in 0..producer.job_count {
+            let (index, _) = receiver.recv().unwrap().unwrap();
+            indexes.push(index);
+        }
+        producer.join().unwrap();
+        indexes.sort_unstable();
+        assert_eq!(indexes, vec![0, 1]);
     }
 
     fn entry(path: &str, len: u64) -> ManifestEntry {
