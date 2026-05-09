@@ -75,6 +75,7 @@ pub fn build_plan(source: &Manifest, dest: &Manifest, options: &SyncOptions) -> 
                         actions.push(PlanAction::TransferFile {
                             path: source_entry.path.clone(),
                             len: source_entry.len,
+                            resume_offset: 0,
                         });
                         stats.files_to_transfer += 1;
                     }

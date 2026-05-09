@@ -254,7 +254,10 @@ impl TransferProducer {
 
 #[derive(Clone, Debug)]
 enum TransferJob {
-    File(ManifestEntry),
+    File {
+        entry: ManifestEntry,
+        offset: u64,
+    },
     Bundle(Vec<ManifestEntry>),
     Delta {
         entry: ManifestEntry,
@@ -265,7 +268,10 @@ enum TransferJob {
 
 #[derive(Debug)]
 enum PreparedTransfer {
-    File(ManifestEntry),
+    File {
+        entry: ManifestEntry,
+        offset: u64,
+    },
     Bundle {
         files: Vec<BundleFile>,
         segments: Vec<Vec<u8>>,
@@ -337,7 +343,11 @@ fn build_transfer_jobs(
 
     for action in actions {
         match action {
-            PlanAction::TransferFile { path, .. } => {
+            PlanAction::TransferFile {
+                path,
+                resume_offset,
+                ..
+            } => {
                 let entry = source_entries.get(path.as_str()).ok_or_else(|| {
                     FrsError::Protocol(format!("receiver requested unknown file {path}"))
                 })?;
@@ -349,7 +359,10 @@ fn build_transfer_jobs(
                     }
                 } else {
                     flush_bundle_job(&mut jobs, &mut bundle);
-                    jobs.push(TransferJob::File(entry.clone()));
+                    jobs.push(TransferJob::File {
+                        entry: entry.clone(),
+                        offset: *resume_offset,
+                    });
                 }
             }
             PlanAction::DeltaFile {
@@ -391,7 +404,7 @@ fn prepare_transfer_job(
     compression: &CompressionMode,
 ) -> Result<PreparedTransfer> {
     match job {
-        TransferJob::File(entry) => Ok(PreparedTransfer::File(entry)),
+        TransferJob::File { entry, offset } => Ok(PreparedTransfer::File { entry, offset }),
         TransferJob::Bundle(entries) => prepare_bundle(source_root, &entries, compression),
         TransferJob::Delta {
             entry,
@@ -407,7 +420,7 @@ fn write_prepared_transfer<W: Write>(
     prepared: PreparedTransfer,
 ) -> Result<()> {
     match prepared {
-        PreparedTransfer::File(entry) => send_file(source_root, writer, &entry),
+        PreparedTransfer::File { entry, offset } => send_file(source_root, writer, &entry, offset),
         PreparedTransfer::Bundle { files, segments } => {
             write_frame(writer, &Frame::Bundle { files })?;
             for segment in segments {
@@ -479,6 +492,7 @@ fn prepare_bundle(
                 header: TransferHeader {
                     path: entry.path.clone(),
                     len: entry.len,
+                    offset: 0,
                     mode: entry.mode,
                     mtime_sec: entry.mtime_sec,
                     mtime_nsec: entry.mtime_nsec,
@@ -503,17 +517,31 @@ fn effective_excludes(excludes: &[String]) -> Vec<String> {
     effective
 }
 
-fn send_file<W: Write>(source_root: &Path, writer: &mut W, entry: &ManifestEntry) -> Result<()> {
+fn send_file<W: Write>(
+    source_root: &Path,
+    writer: &mut W,
+    entry: &ManifestEntry,
+    offset: u64,
+) -> Result<()> {
     if entry.kind != EntryKind::File {
         return Err(FrsError::Protocol(format!(
             "cannot send non-file entry {}",
             entry.path
         )));
     }
+    if offset > entry.len {
+        return Err(FrsError::Protocol(format!(
+            "resume offset {offset} exceeds file length {} for {}",
+            entry.len, entry.path
+        )));
+    }
 
     let path = source_root.join(&entry.path);
     let mut file =
         File::open(&path).map_err(|err| FrsError::io(format!("open {}", path.display()), err))?;
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|err| FrsError::io(format!("seek {}", path.display()), err))?;
 
     write_frame(
         writer,
@@ -521,6 +549,7 @@ fn send_file<W: Write>(source_root: &Path, writer: &mut W, entry: &ManifestEntry
             header: TransferHeader {
                 path: entry.path.clone(),
                 len: entry.len,
+                offset,
                 mode: entry.mode,
                 mtime_sec: entry.mtime_sec,
                 mtime_nsec: entry.mtime_nsec,
@@ -531,11 +560,11 @@ fn send_file<W: Write>(source_root: &Path, writer: &mut W, entry: &ManifestEntry
 
     let copied = io::copy(&mut file, writer)
         .map_err(|err| FrsError::io(format!("send {}", path.display()), err))?;
-    if copied != entry.len {
+    let expected = entry.len - offset;
+    if copied != expected {
         return Err(FrsError::Protocol(format!(
-            "source file {} changed during transfer: sent {copied} bytes, expected {}",
-            path.display(),
-            entry.len
+            "source file {} changed during transfer: sent {copied} bytes, expected {expected}",
+            path.display()
         )));
     }
     Ok(())
@@ -560,6 +589,7 @@ fn prepare_delta(
         header: TransferHeader {
             path: entry.path.clone(),
             len: entry.len,
+            offset: 0,
             mode: entry.mode,
             mtime_sec: entry.mtime_sec,
             mtime_nsec: entry.mtime_nsec,
@@ -604,17 +634,19 @@ mod tests {
             PlanAction::TransferFile {
                 path: small.path.clone(),
                 len: small.len,
+                resume_offset: 0,
             },
             PlanAction::TransferFile {
                 path: large.path.clone(),
                 len: large.len,
+                resume_offset: 0,
             },
         ];
 
         let jobs = build_transfer_jobs(&actions, &entries, 1024).unwrap();
 
         assert!(
-            matches!(jobs.as_slice(), [TransferJob::Bundle(files), TransferJob::File(file)] if files.len() == 1 && file.path == "large.bin")
+            matches!(jobs.as_slice(), [TransferJob::Bundle(files), TransferJob::File { entry, offset }] if files.len() == 1 && entry.path == "large.bin" && *offset == 0)
         );
     }
 
@@ -624,8 +656,14 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
         std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
         let jobs = vec![
-            TransferJob::File(entry("a.txt", 1)),
-            TransferJob::File(entry("b.txt", 1)),
+            TransferJob::File {
+                entry: entry("a.txt", 1),
+                offset: 0,
+            },
+            TransferJob::File {
+                entry: entry("b.txt", 1),
+                offset: 0,
+            },
         ];
 
         let (receiver, producer) = super::spawn_transfer_preparer(

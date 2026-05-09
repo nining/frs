@@ -49,6 +49,7 @@ fn plans_transfers_and_deletes() {
     assert!(plan.actions.contains(&PlanAction::TransferFile {
         path: "app.bin".to_string(),
         len: 42,
+        resume_offset: 0,
     }));
     assert!(plan.actions.contains(&PlanAction::Delete {
         path: "old.bin".to_string(),

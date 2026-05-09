@@ -109,6 +109,7 @@ pub enum PlanAction {
     TransferFile {
         path: String,
         len: u64,
+        resume_offset: u64,
     },
     DeltaFile {
         path: String,
@@ -157,6 +158,7 @@ pub struct SyncPlan {
 pub struct TransferHeader {
     pub path: String,
     pub len: u64,
+    pub offset: u64,
     pub mode: u32,
     pub mtime_sec: i64,
     pub mtime_nsec: u32,

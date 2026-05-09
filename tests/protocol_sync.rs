@@ -201,6 +201,7 @@ fn receiver_applies_compressed_bundle() {
                 header: TransferHeader {
                     path: entry.path,
                     len: entry.len,
+                    offset: 0,
                     mode: entry.mode,
                     mtime_sec: entry.mtime_sec,
                     mtime_nsec: entry.mtime_nsec,
@@ -313,6 +314,7 @@ fn receiver_reconstructs_delta_file() {
             header: TransferHeader {
                 path: entry.path,
                 len: entry.len,
+                offset: 0,
                 mode: entry.mode,
                 mtime_sec: entry.mtime_sec,
                 mtime_nsec: entry.mtime_nsec,
@@ -419,10 +421,109 @@ fn receiver_copies_renamed_remote_file_before_delete() {
     assert!(!dest_dir.path().join("old-name.txt").exists());
 }
 
+#[test]
+fn receiver_resumes_partial_direct_file_transfer() {
+    let source_dir = tempdir().unwrap();
+    let dest_dir = tempdir().unwrap();
+    let payload = b"0123456789abcdef".repeat(512);
+    fs::write(source_dir.path().join("resume.bin"), &payload).unwrap();
+
+    let filter = PathFilter::new(&[]).unwrap();
+    let manifest = scan_directory(
+        source_dir.path(),
+        &ScanOptions {
+            checksum: true,
+            filter: &filter,
+            missing_root_is_empty: false,
+            cache: None,
+        },
+    )
+    .unwrap();
+    let entry = manifest.entries[0].clone();
+    let checksum = entry.checksum.as_deref().unwrap();
+    let partial_dir = dest_dir.path().join(".frs-cache/partials");
+    fs::create_dir_all(&partial_dir).unwrap();
+    fs::write(
+        partial_dir.join(partial_file_name("resume.bin", checksum)),
+        &payload[..1024],
+    )
+    .unwrap();
+
+    let options = SyncOptions {
+        dest_root: dest_dir.path().to_string_lossy().into_owned(),
+        excludes: Vec::new(),
+        cache_db: None,
+        delete: false,
+        dry_run: false,
+        checksum: true,
+        preserve_times: true,
+        preserve_mode: true,
+        small_file_threshold: 0,
+        compression: CompressionMode::Auto,
+        delta_threshold: payload.len() as u64 + 1,
+        delta_block_size: 256,
+    };
+
+    let (client_to_server, server_input) = UnixStream::pair().unwrap();
+    let (server_output, client_from_server) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        run_server_with_io(BufReader::new(server_input), BufWriter::new(server_output))
+    });
+
+    let mut writer = BufWriter::new(client_to_server);
+    let mut reader = BufReader::new(client_from_server);
+    write_frame(
+        &mut writer,
+        &Frame::Init {
+            version: PROTOCOL_VERSION,
+            options,
+            manifest,
+        },
+    )
+    .unwrap();
+
+    let resume_offset = match read_frame(&mut reader).unwrap() {
+        Frame::Plan { plan } => {
+            assert_eq!(plan.stats.bytes_to_transfer, payload.len() as u64 - 1024);
+            match &plan.actions[0] {
+                PlanAction::TransferFile { resume_offset, .. } => *resume_offset,
+                other => panic!("expected transfer action, got {other:?}"),
+            }
+        }
+        other => panic!("expected plan, got {other:?}"),
+    };
+    assert_eq!(resume_offset, 1024);
+
+    send_file_from_offset(source_dir.path(), &mut writer, &entry, resume_offset).unwrap();
+    write_frame(&mut writer, &Frame::End).unwrap();
+
+    match read_frame(&mut reader).unwrap() {
+        Frame::Done { stats } => {
+            assert_eq!(stats.files_written, 1);
+            assert_eq!(stats.encoded_bytes_read, payload.len() as u64 - 1024);
+        }
+        other => panic!("expected done, got {other:?}"),
+    }
+    server.join().unwrap().unwrap();
+    assert_eq!(
+        fs::read(dest_dir.path().join("resume.bin")).unwrap(),
+        payload
+    );
+}
+
 fn send_file<W: Write>(
     source_root: &std::path::Path,
     writer: &mut W,
     entry: &ManifestEntry,
+) -> io::Result<()> {
+    send_file_from_offset(source_root, writer, entry, 0)
+}
+
+fn send_file_from_offset<W: Write>(
+    source_root: &std::path::Path,
+    writer: &mut W,
+    entry: &ManifestEntry,
+    offset: u64,
 ) -> io::Result<()> {
     assert_eq!(entry.kind, EntryKind::File);
     write_frame(
@@ -431,6 +532,7 @@ fn send_file<W: Write>(
             header: TransferHeader {
                 path: entry.path.clone(),
                 len: entry.len,
+                offset,
                 mode: entry.mode,
                 mtime_sec: entry.mtime_sec,
                 mtime_nsec: entry.mtime_nsec,
@@ -440,6 +542,14 @@ fn send_file<W: Write>(
     )
     .unwrap();
     let mut file = File::open(source_root.join(&entry.path))?;
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))?;
     io::copy(&mut file, writer)?;
     Ok(())
+}
+
+fn partial_file_name(relative: &str, checksum: &str) -> String {
+    let path_hash = blake3::hash(relative.as_bytes()).to_hex().to_string();
+    let checksum_prefix = checksum.get(..16).unwrap_or(checksum);
+    format!("{path_hash}-{checksum_prefix}.part")
 }

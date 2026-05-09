@@ -11,8 +11,8 @@ use crate::delta::{apply_delta, build_signatures};
 use crate::error::{FrsError, Result};
 use crate::filter::PathFilter;
 use crate::model::{
-    validate_relative_path, ApplyStats, BundleFile, EntryKind, PlanAction, SyncOptions, SyncPlan,
-    TransferHeader, PROTOCOL_VERSION,
+    validate_relative_path, ApplyStats, BundleFile, EntryKind, Manifest, PlanAction, SyncOptions,
+    SyncPlan, TransferHeader, CACHE_DIR_NAME, PROTOCOL_VERSION,
 };
 use crate::planner::build_plan;
 use crate::protocol::{read_frame, write_frame, Frame};
@@ -93,6 +93,7 @@ fn run_server_inner<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
         cache.replace_manifest(&dest_manifest)?;
     }
     let mut plan = build_plan(&manifest, &dest_manifest, &options);
+    populate_resume_offsets(&mut plan, &dest_root, &manifest)?;
     populate_delta_signatures(&mut plan, &dest_root)?;
 
     write_frame(writer, &Frame::Plan { plan: plan.clone() })?;
@@ -422,6 +423,12 @@ impl ReceiverApplier {
 
     fn receive_file<R: Read>(&mut self, reader: &mut R, header: &TransferHeader) -> Result<()> {
         self.claim_file(header)?;
+        if header.offset > header.len {
+            return Err(FrsError::Protocol(format!(
+                "file {} resume offset {} exceeds length {}",
+                header.path, header.offset, header.len
+            )));
+        }
 
         let dest_path = self.destination_path(&header.path)?;
         if let Some(parent) = dest_path.parent() {
@@ -429,21 +436,40 @@ impl ReceiverApplier {
                 .map_err(|err| FrsError::io(format!("create parent {}", parent.display()), err))?;
         }
 
-        let temp_path = self.next_temp_path(&dest_path);
-        let mut temp_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .map_err(|err| {
-                FrsError::io(format!("create temp file {}", temp_path.display()), err)
-            })?;
+        let temp_path = self.partial_or_temp_path(&dest_path, header)?;
+        if let Some(parent) = temp_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| FrsError::io(format!("create parent {}", parent.display()), err))?;
+        }
+        let mut open_options = OpenOptions::new();
+        open_options.write(true).create(true);
+        if header.offset == 0 {
+            open_options.truncate(true);
+        } else {
+            let partial_len = fs::metadata(&temp_path)
+                .map_err(|err| FrsError::io(format!("read partial {}", temp_path.display()), err))?
+                .len();
+            if partial_len != header.offset {
+                return Err(FrsError::Protocol(format!(
+                    "partial {} length was {}, expected resume offset {}",
+                    temp_path.display(),
+                    partial_len,
+                    header.offset
+                )));
+            }
+            open_options.append(true);
+        }
+        let mut temp_file = open_options.open(&temp_path).map_err(|err| {
+            FrsError::io(format!("open partial file {}", temp_path.display()), err)
+        })?;
 
-        let copied = io::copy(&mut reader.take(header.len), &mut temp_file)
+        let expected_payload = header.len - header.offset;
+        let copied = io::copy(&mut reader.take(expected_payload), &mut temp_file)
             .map_err(|err| FrsError::io(format!("receive file {}", header.path), err))?;
-        if copied != header.len {
+        if copied != expected_payload {
             return Err(FrsError::Protocol(format!(
-                "file {} ended after {copied} bytes, expected {}",
-                header.path, header.len
+                "file {} ended after {copied} bytes, expected {expected_payload}",
+                header.path
             )));
         }
         temp_file
@@ -479,7 +505,7 @@ impl ReceiverApplier {
         if let Some(cache) = self.cache.as_mut() {
             cache.record_filesystem_path(&self.root, &header.path, header.checksum.clone())?;
         }
-        self.stats.encoded_bytes_read += header.len;
+        self.stats.encoded_bytes_read += expected_payload;
         self.stats.files_written += 1;
         self.stats.bytes_written += header.len;
         Ok(())
@@ -729,6 +755,18 @@ impl ReceiverApplier {
             self.temp_counter
         ))
     }
+
+    fn partial_or_temp_path(
+        &mut self,
+        dest_path: &Path,
+        header: &TransferHeader,
+    ) -> Result<PathBuf> {
+        if let Some(checksum) = &header.checksum {
+            Ok(partial_path(&self.root, &header.path, checksum))
+        } else {
+            Ok(self.next_temp_path(dest_path))
+        }
+    }
 }
 
 fn set_mode(path: &Path, mode: u32) -> Result<()> {
@@ -755,4 +793,53 @@ fn populate_delta_signatures(plan: &mut SyncPlan, root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn populate_resume_offsets(plan: &mut SyncPlan, root: &Path, source: &Manifest) -> Result<()> {
+    let source_by_path = source.by_path();
+    for action in &mut plan.actions {
+        if let PlanAction::TransferFile {
+            path,
+            len,
+            resume_offset,
+        } = action
+        {
+            *resume_offset = 0;
+            validate_relative_path(path)?;
+            let Some(checksum) = source_by_path
+                .get(path.as_str())
+                .and_then(|entry| entry.checksum.as_deref())
+            else {
+                continue;
+            };
+            let partial = partial_path(root, path, checksum);
+            let Ok(metadata) = fs::metadata(&partial) else {
+                continue;
+            };
+            if metadata.is_file() {
+                *resume_offset = metadata.len().min(*len);
+            }
+        }
+    }
+
+    plan.stats.bytes_to_transfer = plan
+        .actions
+        .iter()
+        .map(|action| match action {
+            PlanAction::TransferFile {
+                len, resume_offset, ..
+            } => len.saturating_sub(*resume_offset),
+            PlanAction::DeltaFile { len, .. } => *len,
+            _ => 0,
+        })
+        .sum();
+    Ok(())
+}
+
+fn partial_path(root: &Path, relative: &str, checksum: &str) -> PathBuf {
+    let path_hash = blake3::hash(relative.as_bytes()).to_hex().to_string();
+    let checksum_prefix = checksum.get(..16).unwrap_or(checksum);
+    root.join(CACHE_DIR_NAME)
+        .join("partials")
+        .join(format!("{path_hash}-{checksum_prefix}.part"))
 }
