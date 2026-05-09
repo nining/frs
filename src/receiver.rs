@@ -11,8 +11,9 @@ use crate::delta::{apply_delta, build_signatures};
 use crate::error::{FrsError, Result};
 use crate::filter::PathFilter;
 use crate::model::{
-    validate_relative_path, ApplyStats, BundleFile, EntryKind, Manifest, PlanAction, SyncOptions,
-    SyncPlan, TransferHeader, CACHE_DIR_NAME, PROTOCOL_VERSION,
+    validate_relative_path, ApplyStats, BundleFile, EntryKind, Manifest, PlanAction,
+    ProtocolFeatures, SyncOptions, SyncPlan, TransferHeader, CACHE_DIR_NAME, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
 };
 use crate::planner::build_plan;
 use crate::protocol::{read_frame, write_frame, Frame};
@@ -45,7 +46,9 @@ pub fn run_server_with_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) ->
 fn run_server_inner<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<()> {
     let init = read_frame(reader)?;
     let Frame::Init {
+        min_version,
         version,
+        features,
         options,
         manifest,
     } = init
@@ -55,11 +58,7 @@ fn run_server_inner<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
         ));
     };
 
-    if version != PROTOCOL_VERSION {
-        return Err(FrsError::Protocol(format!(
-            "unsupported protocol version {version}, expected {PROTOCOL_VERSION}"
-        )));
-    }
+    let negotiated_features = negotiate_protocol(min_version, version, &features)?;
 
     let filter = PathFilter::new(&options.excludes)?;
     let dest_root = PathBuf::from(&options.dest_root);
@@ -96,7 +95,14 @@ fn run_server_inner<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
     populate_resume_offsets(&mut plan, &dest_root, &manifest)?;
     populate_delta_signatures(&mut plan, &dest_root)?;
 
-    write_frame(writer, &Frame::Plan { plan: plan.clone() })?;
+    write_frame(
+        writer,
+        &Frame::Plan {
+            version: PROTOCOL_VERSION,
+            features: negotiated_features,
+            plan: plan.clone(),
+        },
+    )?;
 
     let mut applier = ReceiverApplier::new(dest_root, options, plan, cache);
     applier.prepare()?;
@@ -795,6 +801,37 @@ fn populate_delta_signatures(plan: &mut SyncPlan, root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn negotiate_protocol(
+    sender_min: u32,
+    sender_version: u32,
+    sender_features: &ProtocolFeatures,
+) -> Result<ProtocolFeatures> {
+    if sender_min > sender_version {
+        return Err(FrsError::Protocol(format!(
+            "invalid sender protocol range {sender_min}..{sender_version}"
+        )));
+    }
+    if sender_version < MIN_PROTOCOL_VERSION || sender_min > PROTOCOL_VERSION {
+        return Err(FrsError::Protocol(format!(
+            "incompatible protocol range: sender {sender_min}..{sender_version}, receiver {MIN_PROTOCOL_VERSION}..{PROTOCOL_VERSION}"
+        )));
+    }
+
+    let features = sender_features.negotiate(&ProtocolFeatures::current());
+    if !features.bundles
+        || !features.compression
+        || !features.deltas
+        || !features.remote_copies
+        || !features.resume_offsets
+    {
+        return Err(FrsError::Protocol(
+            "sender does not support required protocol features".to_string(),
+        ));
+    }
+
+    Ok(features)
+}
+
 fn populate_resume_offsets(plan: &mut SyncPlan, root: &Path, source: &Manifest) -> Result<()> {
     let source_by_path = source.by_path();
     for action in &mut plan.actions {
@@ -842,4 +879,29 @@ fn partial_path(root: &Path, relative: &str, checksum: &str) -> PathBuf {
     root.join(CACHE_DIR_NAME)
         .join("partials")
         .join(format!("{path_hash}-{checksum_prefix}.part"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::negotiate_protocol;
+    use crate::model::{ProtocolFeatures, PROTOCOL_VERSION};
+
+    #[test]
+    fn rejects_incompatible_protocol_range() {
+        let err = negotiate_protocol(
+            PROTOCOL_VERSION + 1,
+            PROTOCOL_VERSION + 2,
+            &ProtocolFeatures::current(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("incompatible protocol range"));
+    }
+
+    #[test]
+    fn rejects_missing_required_feature() {
+        let mut features = ProtocolFeatures::current();
+        features.deltas = false;
+        let err = negotiate_protocol(PROTOCOL_VERSION, PROTOCOL_VERSION, &features).unwrap_err();
+        assert!(err.to_string().contains("required protocol features"));
+    }
 }

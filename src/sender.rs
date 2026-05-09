@@ -11,8 +11,8 @@ use crate::delta::build_delta;
 use crate::error::{FrsError, Result};
 use crate::filter::PathFilter;
 use crate::model::{
-    BundleFile, CompressionMode, EntryKind, ManifestEntry, PlanAction, SyncOptions, TransferHeader,
-    CACHE_DIR_NAME, PROTOCOL_VERSION,
+    BundleFile, CompressionMode, EntryKind, ManifestEntry, PlanAction, ProtocolFeatures,
+    SyncOptions, TransferHeader, CACHE_DIR_NAME, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use crate::protocol::{read_frame, write_frame, Frame};
 use crate::remote::{spawn_server, RemoteSpec, SshControl};
@@ -131,14 +131,23 @@ pub fn push(config: PushConfig) -> Result<()> {
     write_frame(
         &mut writer,
         &Frame::Init {
+            min_version: MIN_PROTOCOL_VERSION,
             version: PROTOCOL_VERSION,
+            features: ProtocolFeatures::current(),
             options,
             manifest,
         },
     )?;
 
     let plan = match read_frame(&mut reader)? {
-        Frame::Plan { plan } => plan,
+        Frame::Plan {
+            version,
+            features,
+            plan,
+        } => {
+            validate_negotiated_protocol(version, &features)?;
+            plan
+        }
         Frame::Error { message } => return Err(FrsError::Protocol(message)),
         other => {
             return Err(FrsError::Protocol(format!(
@@ -515,6 +524,25 @@ fn effective_excludes(excludes: &[String]) -> Vec<String> {
     let mut effective = excludes.to_vec();
     effective.push(format!("{CACHE_DIR_NAME}/"));
     effective
+}
+
+fn validate_negotiated_protocol(version: u32, features: &ProtocolFeatures) -> Result<()> {
+    if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) {
+        return Err(FrsError::Protocol(format!(
+            "receiver selected incompatible protocol version {version}; sender supports {MIN_PROTOCOL_VERSION}..{PROTOCOL_VERSION}"
+        )));
+    }
+    if !features.bundles
+        || !features.compression
+        || !features.deltas
+        || !features.remote_copies
+        || !features.resume_offsets
+    {
+        return Err(FrsError::Protocol(
+            "receiver did not negotiate required protocol features".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn send_file<W: Write>(

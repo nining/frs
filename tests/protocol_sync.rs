@@ -10,8 +10,8 @@ use std::thread;
 use fast_remote_sync::delta::build_delta;
 use fast_remote_sync::filter::PathFilter;
 use fast_remote_sync::model::{
-    BundleFile, CompressionMode, EntryKind, ManifestEntry, PlanAction, SyncOptions, TransferHeader,
-    PROTOCOL_VERSION,
+    BundleFile, CompressionMode, EntryKind, ManifestEntry, PlanAction, ProtocolFeatures,
+    SyncOptions, TransferHeader, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use fast_remote_sync::protocol::{read_frame, write_frame, Frame};
 use fast_remote_sync::receiver::run_server_with_io;
@@ -75,7 +75,9 @@ fn receiver_applies_manifest_plan_and_delete() {
     write_frame(
         &mut writer,
         &Frame::Init {
+            min_version: MIN_PROTOCOL_VERSION,
             version: PROTOCOL_VERSION,
+            features: ProtocolFeatures::current(),
             options,
             manifest,
         },
@@ -83,7 +85,7 @@ fn receiver_applies_manifest_plan_and_delete() {
     .unwrap();
 
     let plan = match read_frame(&mut reader).unwrap() {
-        Frame::Plan { plan } => plan,
+        Frame::Plan { plan, .. } => plan,
         other => panic!("expected plan, got {other:?}"),
     };
 
@@ -175,7 +177,9 @@ fn receiver_applies_compressed_bundle() {
     write_frame(
         &mut writer,
         &Frame::Init {
+            min_version: MIN_PROTOCOL_VERSION,
             version: PROTOCOL_VERSION,
+            features: ProtocolFeatures::current(),
             options,
             manifest,
         },
@@ -183,7 +187,7 @@ fn receiver_applies_compressed_bundle() {
     .unwrap();
 
     let plan = match read_frame(&mut reader).unwrap() {
-        Frame::Plan { plan } => plan,
+        Frame::Plan { plan, .. } => plan,
         other => panic!("expected plan, got {other:?}"),
     };
     assert_eq!(plan.stats.files_to_transfer, 1);
@@ -278,7 +282,9 @@ fn receiver_reconstructs_delta_file() {
     write_frame(
         &mut writer,
         &Frame::Init {
+            min_version: MIN_PROTOCOL_VERSION,
             version: PROTOCOL_VERSION,
+            features: ProtocolFeatures::current(),
             options,
             manifest,
         },
@@ -286,7 +292,7 @@ fn receiver_reconstructs_delta_file() {
     .unwrap();
 
     let (block_size, signatures) = match read_frame(&mut reader).unwrap() {
-        Frame::Plan { plan } => match &plan.actions[0] {
+        Frame::Plan { plan, .. } => match &plan.actions[0] {
             PlanAction::DeltaFile {
                 block_size,
                 signatures,
@@ -389,7 +395,9 @@ fn receiver_copies_renamed_remote_file_before_delete() {
     write_frame(
         &mut writer,
         &Frame::Init {
+            min_version: MIN_PROTOCOL_VERSION,
             version: PROTOCOL_VERSION,
+            features: ProtocolFeatures::current(),
             options,
             manifest,
         },
@@ -397,7 +405,7 @@ fn receiver_copies_renamed_remote_file_before_delete() {
     .unwrap();
 
     match read_frame(&mut reader).unwrap() {
-        Frame::Plan { plan } => {
+        Frame::Plan { plan, .. } => {
             assert_eq!(plan.stats.remote_copies, 1);
             assert_eq!(plan.stats.deletes, 1);
         }
@@ -475,7 +483,9 @@ fn receiver_resumes_partial_direct_file_transfer() {
     write_frame(
         &mut writer,
         &Frame::Init {
+            min_version: MIN_PROTOCOL_VERSION,
             version: PROTOCOL_VERSION,
+            features: ProtocolFeatures::current(),
             options,
             manifest,
         },
@@ -483,7 +493,7 @@ fn receiver_resumes_partial_direct_file_transfer() {
     .unwrap();
 
     let resume_offset = match read_frame(&mut reader).unwrap() {
-        Frame::Plan { plan } => {
+        Frame::Plan { plan, .. } => {
             assert_eq!(plan.stats.bytes_to_transfer, payload.len() as u64 - 1024);
             match &plan.actions[0] {
                 PlanAction::TransferFile { resume_offset, .. } => *resume_offset,

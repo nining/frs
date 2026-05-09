@@ -4,9 +4,41 @@ use std::path::{Component, Path};
 
 use crate::error::{FrsError, Result};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const MIN_PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const CACHE_DIR_NAME: &str = ".frs-cache";
 pub const CACHE_DB_FILE_NAME: &str = "frs.db";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProtocolFeatures {
+    pub bundles: bool,
+    pub compression: bool,
+    pub deltas: bool,
+    pub remote_copies: bool,
+    pub resume_offsets: bool,
+}
+
+impl ProtocolFeatures {
+    pub fn current() -> Self {
+        Self {
+            bundles: true,
+            compression: true,
+            deltas: true,
+            remote_copies: true,
+            resume_offsets: true,
+        }
+    }
+
+    pub fn negotiate(&self, other: &Self) -> Self {
+        Self {
+            bundles: self.bundles && other.bundles,
+            compression: self.compression && other.compression,
+            deltas: self.deltas && other.deltas,
+            remote_copies: self.remote_copies && other.remote_copies,
+            resume_offsets: self.resume_offsets && other.resume_offsets,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

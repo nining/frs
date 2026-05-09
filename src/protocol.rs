@@ -4,18 +4,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{FrsError, Result};
 use crate::model::{
-    ApplyStats, BundleFile, DeltaOp, Manifest, SyncOptions, SyncPlan, TransferHeader,
+    ApplyStats, BundleFile, DeltaOp, Manifest, ProtocolFeatures, SyncOptions, SyncPlan,
+    TransferHeader,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
     Init {
+        min_version: u32,
         version: u32,
+        features: ProtocolFeatures,
         options: SyncOptions,
         manifest: Manifest,
     },
     Plan {
+        version: u32,
+        features: ProtocolFeatures,
         plan: SyncPlan,
     },
     File {
