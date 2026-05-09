@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 use crate::cache::MetadataCache;
 use crate::delta::build_delta;
@@ -33,6 +35,7 @@ pub struct PushConfig {
     pub compression: CompressionMode,
     pub delta_threshold: u64,
     pub delta_block_size: u64,
+    pub transfer_window: usize,
     pub ssh_compression: bool,
     pub ssh_args: Vec<String>,
     pub remote_program: String,
@@ -42,7 +45,7 @@ pub fn push(config: PushConfig) -> Result<()> {
     let remote = RemoteSpec::parse(&config.destination)?;
     let excludes = effective_excludes(&config.excludes);
     let filter = PathFilter::new(&excludes)?;
-    let source_root = config.source;
+    let source_root = config.source.clone();
     let mut local_cache = if config.use_cache {
         let cache_path = config
             .cache_db
@@ -138,54 +141,13 @@ pub fn push(config: PushConfig) -> Result<()> {
     print_plan(&plan.stats, config.dry_run);
 
     if !config.dry_run {
-        let mut bundle = Vec::new();
-        for action in &plan.actions {
-            if let PlanAction::TransferFile { path, .. } = action {
-                let entry = source_entries.get(path.as_str()).ok_or_else(|| {
-                    FrsError::Protocol(format!("receiver requested unknown file {path}"))
-                })?;
-                if entry.len <= config.small_file_threshold {
-                    bundle.push(entry);
-                    let pending_bytes: u64 = bundle.iter().map(|entry| entry.len).sum();
-                    if bundle.len() >= 512 || pending_bytes >= 4 * 1024 * 1024 {
-                        send_bundle(&source_root, &mut writer, &bundle, &config.compression)?;
-                        bundle.clear();
-                    }
-                } else {
-                    if !bundle.is_empty() {
-                        send_bundle(&source_root, &mut writer, &bundle, &config.compression)?;
-                        bundle.clear();
-                    }
-                    send_file(&source_root, &mut writer, entry)?;
-                }
-            }
-            if let PlanAction::DeltaFile {
-                path,
-                block_size,
-                signatures,
-                ..
-            } = action
-            {
-                if !bundle.is_empty() {
-                    send_bundle(&source_root, &mut writer, &bundle, &config.compression)?;
-                    bundle.clear();
-                }
-                let entry = source_entries.get(path.as_str()).ok_or_else(|| {
-                    FrsError::Protocol(format!("receiver requested unknown delta file {path}"))
-                })?;
-                send_delta(
-                    &source_root,
-                    &mut writer,
-                    entry,
-                    *block_size,
-                    signatures,
-                    &config.compression,
-                )?;
-            }
-        }
-        if !bundle.is_empty() {
-            send_bundle(&source_root, &mut writer, &bundle, &config.compression)?;
-        }
+        send_transfer_plan(
+            &source_root,
+            &mut writer,
+            &plan.actions,
+            &source_entries,
+            &config,
+        )?;
     }
 
     write_frame(&mut writer, &Frame::End)?;
@@ -227,12 +189,220 @@ pub fn push(config: PushConfig) -> Result<()> {
     Ok(())
 }
 
-fn send_bundle<W: Write>(
+fn send_transfer_plan<W: Write>(
     source_root: &Path,
     writer: &mut W,
-    entries: &[&ManifestEntry],
-    compression: &CompressionMode,
+    actions: &[PlanAction],
+    source_entries: &BTreeMap<String, ManifestEntry>,
+    config: &PushConfig,
 ) -> Result<()> {
+    let jobs = build_transfer_jobs(actions, source_entries, config.small_file_threshold)?;
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let (receiver, producer) = spawn_transfer_preparer(
+        source_root.to_path_buf(),
+        jobs.len(),
+        jobs,
+        config.compression.clone(),
+        config.transfer_window,
+    );
+
+    for _ in 0..producer.job_count {
+        let prepared = receiver
+            .recv()
+            .map_err(|err| FrsError::Protocol(format!("transfer producer stopped: {err}")))??;
+        write_prepared_transfer(source_root, writer, prepared)?;
+    }
+
+    producer.join()?;
+    Ok(())
+}
+
+struct TransferProducer {
+    job_count: usize,
+    handle: thread::JoinHandle<Result<()>>,
+}
+
+impl TransferProducer {
+    fn join(self) -> Result<()> {
+        self.handle
+            .join()
+            .map_err(|_| FrsError::Protocol("transfer producer panicked".to_string()))?
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TransferJob {
+    File(ManifestEntry),
+    Bundle(Vec<ManifestEntry>),
+    Delta {
+        entry: ManifestEntry,
+        block_size: u64,
+        signatures: Vec<crate::model::BlockSignature>,
+    },
+}
+
+#[derive(Debug)]
+enum PreparedTransfer {
+    File(ManifestEntry),
+    Bundle {
+        files: Vec<BundleFile>,
+        segments: Vec<Vec<u8>>,
+    },
+    Delta {
+        header: TransferHeader,
+        base_path: String,
+        ops: Vec<crate::model::DeltaOp>,
+        segments: Vec<Vec<u8>>,
+    },
+}
+
+fn spawn_transfer_preparer(
+    source_root: PathBuf,
+    job_count: usize,
+    jobs: Vec<TransferJob>,
+    compression: CompressionMode,
+    transfer_window: usize,
+) -> (Receiver<Result<PreparedTransfer>>, TransferProducer) {
+    let window = transfer_window.max(1);
+    let (sender, receiver) = mpsc::sync_channel(window);
+    let handle = thread::spawn(move || {
+        for job in jobs {
+            let prepared = prepare_transfer_job(&source_root, job, &compression);
+            let should_stop = prepared.is_err();
+            if sender.send(prepared).is_err() {
+                return Ok(());
+            }
+            if should_stop {
+                return Ok(());
+            }
+        }
+        Ok(())
+    });
+    (receiver, TransferProducer { job_count, handle })
+}
+
+fn build_transfer_jobs(
+    actions: &[PlanAction],
+    source_entries: &BTreeMap<String, ManifestEntry>,
+    small_file_threshold: u64,
+) -> Result<Vec<TransferJob>> {
+    let mut jobs = Vec::new();
+    let mut bundle = Vec::new();
+
+    for action in actions {
+        match action {
+            PlanAction::TransferFile { path, .. } => {
+                let entry = source_entries.get(path.as_str()).ok_or_else(|| {
+                    FrsError::Protocol(format!("receiver requested unknown file {path}"))
+                })?;
+                if entry.len <= small_file_threshold {
+                    bundle.push(entry.clone());
+                    let pending_bytes: u64 = bundle.iter().map(|entry| entry.len).sum();
+                    if bundle.len() >= 512 || pending_bytes >= 4 * 1024 * 1024 {
+                        jobs.push(TransferJob::Bundle(std::mem::take(&mut bundle)));
+                    }
+                } else {
+                    flush_bundle_job(&mut jobs, &mut bundle);
+                    jobs.push(TransferJob::File(entry.clone()));
+                }
+            }
+            PlanAction::DeltaFile {
+                path,
+                block_size,
+                signatures,
+                ..
+            } => {
+                flush_bundle_job(&mut jobs, &mut bundle);
+                let entry = source_entries.get(path.as_str()).ok_or_else(|| {
+                    FrsError::Protocol(format!("receiver requested unknown delta file {path}"))
+                })?;
+                jobs.push(TransferJob::Delta {
+                    entry: entry.clone(),
+                    block_size: *block_size,
+                    signatures: signatures.clone(),
+                });
+            }
+            PlanAction::EnsureDir { .. }
+            | PlanAction::CreateSymlink { .. }
+            | PlanAction::Delete { .. }
+            | PlanAction::CopyRemote { .. } => {}
+        }
+    }
+
+    flush_bundle_job(&mut jobs, &mut bundle);
+    Ok(jobs)
+}
+
+fn flush_bundle_job(jobs: &mut Vec<TransferJob>, bundle: &mut Vec<ManifestEntry>) {
+    if !bundle.is_empty() {
+        jobs.push(TransferJob::Bundle(std::mem::take(bundle)));
+    }
+}
+
+fn prepare_transfer_job(
+    source_root: &Path,
+    job: TransferJob,
+    compression: &CompressionMode,
+) -> Result<PreparedTransfer> {
+    match job {
+        TransferJob::File(entry) => Ok(PreparedTransfer::File(entry)),
+        TransferJob::Bundle(entries) => prepare_bundle(source_root, &entries, compression),
+        TransferJob::Delta {
+            entry,
+            block_size,
+            signatures,
+        } => prepare_delta(source_root, &entry, block_size, &signatures, compression),
+    }
+}
+
+fn write_prepared_transfer<W: Write>(
+    source_root: &Path,
+    writer: &mut W,
+    prepared: PreparedTransfer,
+) -> Result<()> {
+    match prepared {
+        PreparedTransfer::File(entry) => send_file(source_root, writer, &entry),
+        PreparedTransfer::Bundle { files, segments } => {
+            write_frame(writer, &Frame::Bundle { files })?;
+            for segment in segments {
+                writer
+                    .write_all(&segment)
+                    .map_err(|err| FrsError::io("send bundled segment", err))?;
+            }
+            Ok(())
+        }
+        PreparedTransfer::Delta {
+            header,
+            base_path,
+            ops,
+            segments,
+        } => {
+            write_frame(
+                writer,
+                &Frame::Delta {
+                    header,
+                    base_path,
+                    ops,
+                },
+            )?;
+            for segment in segments {
+                writer
+                    .write_all(&segment)
+                    .map_err(|err| FrsError::io("send delta segment", err))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn prepare_bundle(
+    source_root: &Path,
+    entries: &[ManifestEntry],
+    compression: &CompressionMode,
+) -> Result<PreparedTransfer> {
     struct Prepared {
         file: BundleFile,
         bytes: Vec<u8>,
@@ -278,18 +448,10 @@ fn send_bundle<W: Write>(
         });
     }
 
-    write_frame(
-        writer,
-        &Frame::Bundle {
-            files: prepared.iter().map(|item| item.file.clone()).collect(),
-        },
-    )?;
-    for item in prepared {
-        writer
-            .write_all(&item.bytes)
-            .map_err(|err| FrsError::io(format!("send bundled {}", item.file.header.path), err))?;
-    }
-    Ok(())
+    Ok(PreparedTransfer::Bundle {
+        files: prepared.iter().map(|item| item.file.clone()).collect(),
+        segments: prepared.into_iter().map(|item| item.bytes).collect(),
+    })
 }
 
 fn effective_excludes(excludes: &[String]) -> Vec<String> {
@@ -336,14 +498,13 @@ fn send_file<W: Write>(source_root: &Path, writer: &mut W, entry: &ManifestEntry
     Ok(())
 }
 
-fn send_delta<W: Write>(
+fn prepare_delta(
     source_root: &Path,
-    writer: &mut W,
     entry: &ManifestEntry,
     block_size: u64,
     signatures: &[crate::model::BlockSignature],
     compression: &CompressionMode,
-) -> Result<()> {
+) -> Result<PreparedTransfer> {
     if entry.kind != EntryKind::File {
         return Err(FrsError::Protocol(format!(
             "cannot delta non-file entry {}",
@@ -352,27 +513,19 @@ fn send_delta<W: Write>(
     }
     let path = source_root.join(&entry.path);
     let delta = build_delta(&path, block_size, signatures, compression)?;
-    write_frame(
-        writer,
-        &Frame::Delta {
-            header: TransferHeader {
-                path: entry.path.clone(),
-                len: entry.len,
-                mode: entry.mode,
-                mtime_sec: entry.mtime_sec,
-                mtime_nsec: entry.mtime_nsec,
-                checksum: entry.checksum.clone(),
-            },
-            base_path: entry.path.clone(),
-            ops: delta.ops,
+    Ok(PreparedTransfer::Delta {
+        header: TransferHeader {
+            path: entry.path.clone(),
+            len: entry.len,
+            mode: entry.mode,
+            mtime_sec: entry.mtime_sec,
+            mtime_nsec: entry.mtime_nsec,
+            checksum: entry.checksum.clone(),
         },
-    )?;
-    for segment in delta.data_segments {
-        writer
-            .write_all(&segment)
-            .map_err(|err| FrsError::io(format!("send delta {}", entry.path), err))?;
-    }
-    Ok(())
+        base_path: entry.path.clone(),
+        ops: delta.ops,
+        segments: delta.data_segments,
+    })
 }
 
 fn print_plan(stats: &crate::model::PlanStats, dry_run: bool) {
@@ -388,4 +541,52 @@ fn print_plan(stats: &crate::model::PlanStats, dry_run: bool) {
         stats.deletes,
         stats.unchanged
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_transfer_jobs, TransferJob};
+    use crate::model::{EntryKind, ManifestEntry, PlanAction};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn transfer_jobs_group_small_files_and_keep_large_files_streaming() {
+        let small = entry("small.txt", 10);
+        let large = entry("large.bin", 10_000);
+        let entries = BTreeMap::from([
+            (small.path.clone(), small.clone()),
+            (large.path.clone(), large.clone()),
+        ]);
+        let actions = vec![
+            PlanAction::TransferFile {
+                path: small.path.clone(),
+                len: small.len,
+            },
+            PlanAction::TransferFile {
+                path: large.path.clone(),
+                len: large.len,
+            },
+        ];
+
+        let jobs = build_transfer_jobs(&actions, &entries, 1024).unwrap();
+
+        assert!(
+            matches!(jobs.as_slice(), [TransferJob::Bundle(files), TransferJob::File(file)] if files.len() == 1 && file.path == "large.bin")
+        );
+    }
+
+    fn entry(path: &str, len: u64) -> ManifestEntry {
+        ManifestEntry {
+            path: path.to_string(),
+            kind: EntryKind::File,
+            len,
+            mode: 0o644,
+            mtime_sec: 1,
+            mtime_nsec: 0,
+            dev: 1,
+            ino: len,
+            checksum: Some(format!("checksum-{path}")),
+            link_target: None,
+        }
+    }
 }
