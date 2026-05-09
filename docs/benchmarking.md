@@ -24,5 +24,13 @@ scripts/benchmark_profiles.sh
 
 The remote host must have a compatible `frs` binary in PATH, or set `FRS_BIN` locally and pass `--remote-program` by editing the script invocation if you are testing a non-PATH install.
 
+You can install the remote binary first:
+
+```bash
+frs install-remote deploy@example.com:/usr/local/bin/frs --local-bin target/release/frs
+```
+
 Set `FRS_BENCH_KEEP=1` to keep the generated local profile data after the run. The script always uses `--delete` and should point at a disposable remote path.
+
+The benchmark script is intentionally not part of `cargo test` because it mutates a real remote path and depends on SSH credentials.
 

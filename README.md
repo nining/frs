@@ -37,6 +37,12 @@ Install `target/release/frs` on both the local machine and the remote host. The 
 frs push ./public deploy@example.com:/srv/public --remote-program /usr/local/bin/frs
 ```
 
+Bootstrap a remote host:
+
+```bash
+frs install-remote deploy@example.com:/usr/local/bin/frs --local-bin target/release/frs
+```
+
 ## Usage
 
 ```bash
@@ -62,6 +68,8 @@ frs push ./public deploy@example.com:/srv/www --ssh-arg=-p --ssh-arg=2222
 
 `frs` keeps a metadata cache in `.frs-cache/frs.db` under both the local source root and the remote destination root. The cache is automatically excluded from sync and delete decisions. Use `--no-cache` to disable it, `--cache-db` to move the local database, or `--remote-cache-db` to move the remote database.
 
+Interrupted direct file transfers leave deterministic partials under `.frs-cache/partials`. A later run with the same source checksum resumes from the partial length instead of sending the file from byte zero.
+
 Changed files at or below `--small-file-threshold` are packed into bundle frames to reduce per-file protocol overhead. Bundled payloads use `--compression auto` by default, which skips known compressed media/archive formats and keeps the raw payload if zstd does not help.
 
 Changed files at or above `--delta-threshold` use receiver block signatures. The sender emits copy/data operations so the receiver reconstructs the new file from existing remote blocks plus literal changed bytes.
@@ -74,10 +82,22 @@ Use `--ssh-control-path` with `--ssh-control-persist` for frequent small syncs. 
 
 See [docs/benchmarking.md](docs/benchmarking.md) for repeatable performance profiles.
 
+The sender and receiver negotiate protocol version/features during startup. Mismatched binaries fail before payload transfer.
+
+## Integration Testing
+
+The default test suite uses in-process protocol tests and does not require SSH. To run the opt-in SSH e2e test, point it at a disposable remote path:
+
+```bash
+FRS_E2E_DEST='deploy@example.com:/tmp/frs-e2e' cargo test --test ssh_e2e -- --nocapture
+```
+
+Set `FRS_E2E_REMOTE_PROGRAM` if the remote binary is not named `frs`.
+
 ## Current Limitations
 
 - Only push mode is implemented.
-- The destination host must be Unix-like for symlink and permission preservation.
+- Local and destination hosts must be Unix-like. The crate intentionally fails to compile on non-Unix targets today.
 - Remote stdout is reserved for the protocol; shell startup scripts for non-interactive SSH sessions must not print banners.
 
 ## Verification
