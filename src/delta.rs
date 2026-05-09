@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::error::{FrsError, Result};
@@ -13,6 +13,8 @@ pub struct PreparedDelta {
     pub data_segments: Vec<Vec<u8>>,
     pub encoded_bytes: u64,
 }
+
+const LITERAL_FLUSH_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn build_signatures(path: &Path, block_size: u64) -> Result<Vec<BlockSignature>> {
     let block_size = checked_block_size(block_size)?;
@@ -49,15 +51,9 @@ pub fn build_delta(
     compression: &CompressionMode,
 ) -> Result<PreparedDelta> {
     let block_size = checked_block_size(block_size)?;
-    let mut source = Vec::new();
-    File::open(source_path)
-        .map_err(|err| FrsError::io(format!("open {}", source_path.display()), err))?
-        .read_to_end(&mut source)
-        .map_err(|err| FrsError::io(format!("read {}", source_path.display()), err))?;
-
-    if source.len() < block_size || signatures.is_empty() {
-        return literal_delta(source_path, &source, compression);
-    }
+    let file = File::open(source_path)
+        .map_err(|err| FrsError::io(format!("open {}", source_path.display()), err))?;
+    let mut reader = BufReader::new(file);
 
     let mut by_weak: HashMap<u32, Vec<&BlockSignature>> = HashMap::new();
     for signature in signatures {
@@ -67,19 +63,36 @@ pub fn build_delta(
     }
 
     if by_weak.is_empty() {
-        return literal_delta(source_path, &source, compression);
+        return literal_delta_from_reader(source_path, &mut reader, compression);
     }
 
     let mut ops = Vec::new();
     let mut data_segments = Vec::new();
     let mut literal = Vec::new();
     let mut encoded_bytes = 0_u64;
-    let mut offset = 0_usize;
+    let mut window = Vec::with_capacity(block_size);
+    read_up_to(&mut reader, block_size, &mut window, source_path)?;
 
-    while offset + block_size <= source.len() {
-        let window = &source[offset..offset + block_size];
-        let weak = weak_checksum(window);
-        if let Some(signature) = matching_signature(window, weak, &by_weak) {
+    if window.len() < block_size {
+        literal.extend_from_slice(&window);
+        flush_literal(
+            source_path,
+            &mut ops,
+            &mut data_segments,
+            &mut encoded_bytes,
+            &mut literal,
+            compression,
+        )?;
+        return Ok(PreparedDelta {
+            ops,
+            data_segments,
+            encoded_bytes,
+        });
+    }
+
+    loop {
+        let weak = weak_checksum(&window);
+        if let Some(signature) = matching_signature(&window, weak, &by_weak) {
             flush_literal(
                 source_path,
                 &mut ops,
@@ -92,14 +105,35 @@ pub fn build_delta(
                 offset: signature.offset,
                 len: signature.len,
             });
-            offset += signature.len as usize;
+            window.clear();
+            read_up_to(&mut reader, block_size, &mut window, source_path)?;
+            if window.len() < block_size {
+                break;
+            }
         } else {
-            literal.push(source[offset]);
-            offset += 1;
+            literal.push(window.remove(0));
+            if literal.len() >= LITERAL_FLUSH_BYTES {
+                flush_literal(
+                    source_path,
+                    &mut ops,
+                    &mut data_segments,
+                    &mut encoded_bytes,
+                    &mut literal,
+                    compression,
+                )?;
+            }
+            let mut next = [0_u8; 1];
+            let read = reader
+                .read(&mut next)
+                .map_err(|err| FrsError::io(format!("read {}", source_path.display()), err))?;
+            if read == 0 {
+                break;
+            }
+            window.push(next[0]);
         }
     }
 
-    literal.extend_from_slice(&source[offset..]);
+    literal.extend_from_slice(&window);
     flush_literal(
         source_path,
         &mut ops,
@@ -193,20 +227,38 @@ fn matching_signature<'a>(
     })
 }
 
-fn literal_delta(
+fn literal_delta_from_reader<R: Read>(
     source_path: &Path,
-    source: &[u8],
+    reader: &mut R,
     compression: &CompressionMode,
 ) -> Result<PreparedDelta> {
-    let (encoding, encoded) = encode_payload(source_path, source, compression)?;
+    let mut ops = Vec::new();
+    let mut data_segments = Vec::new();
+    let mut encoded_bytes = 0_u64;
+    let mut buffer = vec![0_u8; LITERAL_FLUSH_BYTES];
+
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|err| FrsError::io(format!("read {}", source_path.display()), err))?;
+        if read == 0 {
+            break;
+        }
+        let mut literal = buffer[..read].to_vec();
+        flush_literal(
+            source_path,
+            &mut ops,
+            &mut data_segments,
+            &mut encoded_bytes,
+            &mut literal,
+            compression,
+        )?;
+    }
+
     Ok(PreparedDelta {
-        ops: vec![DeltaOp::Data {
-            len: source.len() as u64,
-            encoded_len: encoded.len() as u64,
-            encoding,
-        }],
-        encoded_bytes: encoded.len() as u64,
-        data_segments: vec![encoded],
+        ops,
+        data_segments,
+        encoded_bytes,
     })
 }
 
@@ -240,4 +292,53 @@ fn checked_block_size(block_size: u64) -> Result<usize> {
         )));
     }
     Ok(block_size as usize)
+}
+
+fn read_up_to<R: Read>(
+    reader: &mut R,
+    len: usize,
+    buffer: &mut Vec<u8>,
+    path: &Path,
+) -> Result<()> {
+    while buffer.len() < len {
+        let remaining = len - buffer.len();
+        let mut chunk = vec![0_u8; remaining.min(64 * 1024)];
+        let read = reader
+            .read(&mut chunk)
+            .map_err(|err| FrsError::io(format!("read {}", path.display()), err))?;
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_delta;
+    use crate::model::{BlockSignature, CompressionMode, DeltaOp};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn streaming_delta_splits_large_literal_without_signatures() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("literal.bin");
+        fs::write(&path, vec![7_u8; super::LITERAL_FLUSH_BYTES + 128]).unwrap();
+
+        let delta =
+            build_delta(&path, 1024, &[] as &[BlockSignature], &CompressionMode::Off).unwrap();
+
+        assert!(delta.data_segments.len() >= 2);
+        let literal_bytes: u64 = delta
+            .ops
+            .iter()
+            .map(|op| match op {
+                DeltaOp::Data { len, .. } => *len,
+                DeltaOp::Copy { .. } => 0,
+            })
+            .sum();
+        assert_eq!(literal_bytes, (super::LITERAL_FLUSH_BYTES + 128) as u64);
+    }
 }
