@@ -9,11 +9,13 @@ use std::thread;
 
 use fast_remote_sync::filter::PathFilter;
 use fast_remote_sync::model::{
-    EntryKind, ManifestEntry, PlanAction, SyncOptions, TransferHeader, PROTOCOL_VERSION,
+    BundleFile, CompressionMode, EntryKind, ManifestEntry, PlanAction, SyncOptions, TransferHeader,
+    PROTOCOL_VERSION,
 };
 use fast_remote_sync::protocol::{read_frame, write_frame, Frame};
 use fast_remote_sync::receiver::run_server_with_io;
 use fast_remote_sync::scan::{scan_directory, ScanOptions};
+use fast_remote_sync::transfer::encode_payload;
 use tempfile::tempdir;
 
 #[test]
@@ -53,6 +55,8 @@ fn receiver_applies_manifest_plan_and_delete() {
         checksum: true,
         preserve_times: true,
         preserve_mode: true,
+        small_file_threshold: 64 * 1024,
+        compression: CompressionMode::Auto,
     };
 
     let (client_to_server, server_input) = UnixStream::pair().unwrap();
@@ -114,6 +118,109 @@ fn receiver_applies_manifest_plan_and_delete() {
     assert_eq!(
         fs::read_link(dest_dir.path().join("link")).unwrap(),
         std::path::PathBuf::from("dir/file.txt")
+    );
+}
+
+#[test]
+fn receiver_applies_compressed_bundle() {
+    let source_dir = tempdir().unwrap();
+    let dest_dir = tempdir().unwrap();
+    let payload = b"bundle me\n".repeat(256);
+    fs::write(source_dir.path().join("small.txt"), &payload).unwrap();
+
+    let filter = PathFilter::new(&[]).unwrap();
+    let manifest = scan_directory(
+        source_dir.path(),
+        &ScanOptions {
+            checksum: true,
+            filter: &filter,
+            missing_root_is_empty: false,
+            cache: None,
+        },
+    )
+    .unwrap();
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.path == "small.txt")
+        .unwrap()
+        .clone();
+
+    let options = SyncOptions {
+        dest_root: dest_dir.path().to_string_lossy().into_owned(),
+        excludes: Vec::new(),
+        cache_db: None,
+        delete: false,
+        dry_run: false,
+        checksum: true,
+        preserve_times: true,
+        preserve_mode: true,
+        small_file_threshold: 64 * 1024,
+        compression: CompressionMode::Zstd,
+    };
+
+    let (client_to_server, server_input) = UnixStream::pair().unwrap();
+    let (server_output, client_from_server) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        run_server_with_io(BufReader::new(server_input), BufWriter::new(server_output))
+    });
+
+    let mut writer = BufWriter::new(client_to_server);
+    let mut reader = BufReader::new(client_from_server);
+    write_frame(
+        &mut writer,
+        &Frame::Init {
+            version: PROTOCOL_VERSION,
+            options,
+            manifest,
+        },
+    )
+    .unwrap();
+
+    let plan = match read_frame(&mut reader).unwrap() {
+        Frame::Plan { plan } => plan,
+        other => panic!("expected plan, got {other:?}"),
+    };
+    assert_eq!(plan.stats.files_to_transfer, 1);
+
+    let (encoding, encoded) = encode_payload(
+        &source_dir.path().join(&entry.path),
+        &payload,
+        &CompressionMode::Zstd,
+    )
+    .unwrap();
+    write_frame(
+        &mut writer,
+        &Frame::Bundle {
+            files: vec![BundleFile {
+                header: TransferHeader {
+                    path: entry.path,
+                    len: entry.len,
+                    mode: entry.mode,
+                    mtime_sec: entry.mtime_sec,
+                    mtime_nsec: entry.mtime_nsec,
+                    checksum: entry.checksum,
+                },
+                encoded_len: encoded.len() as u64,
+                encoding,
+            }],
+        },
+    )
+    .unwrap();
+    writer.write_all(&encoded).unwrap();
+    write_frame(&mut writer, &Frame::End).unwrap();
+
+    match read_frame(&mut reader).unwrap() {
+        Frame::Done { stats } => {
+            assert_eq!(stats.files_written, 1);
+            assert!(stats.encoded_bytes_read < stats.bytes_written);
+        }
+        other => panic!("expected done, got {other:?}"),
+    }
+    server.join().unwrap().unwrap();
+    assert_eq!(
+        fs::read(dest_dir.path().join("small.txt")).unwrap(),
+        payload
     );
 }
 

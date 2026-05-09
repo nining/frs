@@ -1,4 +1,6 @@
-use fast_remote_sync::model::{EntryKind, Manifest, ManifestEntry, PlanAction, SyncOptions};
+use fast_remote_sync::model::{
+    CompressionMode, EntryKind, Manifest, ManifestEntry, PlanAction, SyncOptions,
+};
 use fast_remote_sync::planner::build_plan;
 
 fn entry(path: &str, kind: EntryKind, len: u64) -> ManifestEntry {
@@ -26,6 +28,8 @@ fn options(delete: bool) -> SyncOptions {
         checksum: false,
         preserve_times: true,
         preserve_mode: true,
+        small_file_threshold: 64 * 1024,
+        compression: CompressionMode::Auto,
     }
 }
 

@@ -45,6 +45,21 @@ impl Manifest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionMode {
+    Off,
+    Auto,
+    Zstd,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PayloadEncoding {
+    Raw,
+    Zstd,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SyncOptions {
     pub dest_root: String,
     pub excludes: Vec<String>,
@@ -54,6 +69,8 @@ pub struct SyncOptions {
     pub checksum: bool,
     pub preserve_times: bool,
     pub preserve_mode: bool,
+    pub small_file_threshold: u64,
+    pub compression: CompressionMode,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -105,6 +122,13 @@ pub struct TransferHeader {
     pub checksum: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BundleFile {
+    pub header: TransferHeader,
+    pub encoded_len: u64,
+    pub encoding: PayloadEncoding,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ApplyStats {
     pub files_written: usize,
@@ -112,6 +136,7 @@ pub struct ApplyStats {
     pub symlinks_written: usize,
     pub deletes: usize,
     pub bytes_written: u64,
+    pub encoded_bytes_read: u64,
 }
 
 pub fn validate_relative_path(path: &str) -> Result<()> {

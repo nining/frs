@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use fast_remote_sync::model::CompressionMode;
 use fast_remote_sync::sender::{push, PushConfig};
 
 #[derive(Debug, Parser)]
@@ -64,6 +65,14 @@ struct PushArgs {
     #[arg(long)]
     remote_cache_db: Option<String>,
 
+    /// Maximum file size packed into small-file bundle frames.
+    #[arg(long, default_value_t = 64 * 1024)]
+    small_file_threshold: u64,
+
+    /// Payload compression mode for bundled small files.
+    #[arg(long, value_enum, default_value_t = CompressionArg::Auto)]
+    compression: CompressionArg,
+
     /// Add -C to the SSH invocation.
     #[arg(long)]
     ssh_compression: bool,
@@ -99,10 +108,29 @@ fn run() -> fast_remote_sync::Result<()> {
             use_cache: !args.no_cache,
             cache_db: args.cache_db,
             remote_cache_db: args.remote_cache_db,
+            small_file_threshold: args.small_file_threshold,
+            compression: args.compression.into(),
             ssh_compression: args.ssh_compression,
             ssh_args: args.ssh_args,
             remote_program: args.remote_program,
         }),
         Commands::Server => fast_remote_sync::receiver::serve_stdio(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum CompressionArg {
+    Off,
+    Auto,
+    Zstd,
+}
+
+impl From<CompressionArg> for CompressionMode {
+    fn from(value: CompressionArg) -> Self {
+        match value {
+            CompressionArg::Off => CompressionMode::Off,
+            CompressionArg::Auto => CompressionMode::Auto,
+            CompressionArg::Zstd => CompressionMode::Zstd,
+        }
     }
 }

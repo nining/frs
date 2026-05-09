@@ -1,18 +1,19 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::cache::MetadataCache;
 use crate::error::{FrsError, Result};
 use crate::filter::PathFilter;
 use crate::model::{
-    EntryKind, ManifestEntry, PlanAction, SyncOptions, TransferHeader, CACHE_DIR_NAME,
-    PROTOCOL_VERSION,
+    BundleFile, CompressionMode, EntryKind, ManifestEntry, PlanAction, SyncOptions, TransferHeader,
+    CACHE_DIR_NAME, PROTOCOL_VERSION,
 };
 use crate::protocol::{read_frame, write_frame, Frame};
 use crate::remote::{spawn_server, RemoteSpec};
 use crate::scan::{scan_directory, ScanOptions};
+use crate::transfer::encode_payload;
 
 #[derive(Clone, Debug)]
 pub struct PushConfig {
@@ -27,6 +28,8 @@ pub struct PushConfig {
     pub use_cache: bool,
     pub cache_db: Option<PathBuf>,
     pub remote_cache_db: Option<String>,
+    pub small_file_threshold: u64,
+    pub compression: CompressionMode,
     pub ssh_compression: bool,
     pub ssh_args: Vec<String>,
     pub remote_program: String,
@@ -86,6 +89,8 @@ pub fn push(config: PushConfig) -> Result<()> {
         checksum: config.checksum,
         preserve_times: config.preserve_times,
         preserve_mode: config.preserve_mode,
+        small_file_threshold: config.small_file_threshold,
+        compression: config.compression.clone(),
     };
 
     let mut child = spawn_server(
@@ -128,13 +133,30 @@ pub fn push(config: PushConfig) -> Result<()> {
     print_plan(&plan.stats, config.dry_run);
 
     if !config.dry_run {
+        let mut bundle = Vec::new();
         for action in &plan.actions {
             if let PlanAction::TransferFile { path, .. } = action {
                 let entry = source_entries.get(path.as_str()).ok_or_else(|| {
                     FrsError::Protocol(format!("receiver requested unknown file {path}"))
                 })?;
-                send_file(&source_root, &mut writer, entry)?;
+                if entry.len <= config.small_file_threshold {
+                    bundle.push(entry);
+                    let pending_bytes: u64 = bundle.iter().map(|entry| entry.len).sum();
+                    if bundle.len() >= 512 || pending_bytes >= 4 * 1024 * 1024 {
+                        send_bundle(&source_root, &mut writer, &bundle, &config.compression)?;
+                        bundle.clear();
+                    }
+                } else {
+                    if !bundle.is_empty() {
+                        send_bundle(&source_root, &mut writer, &bundle, &config.compression)?;
+                        bundle.clear();
+                    }
+                    send_file(&source_root, &mut writer, entry)?;
+                }
             }
+        }
+        if !bundle.is_empty() {
+            send_bundle(&source_root, &mut writer, &bundle, &config.compression)?;
         }
     }
 
@@ -164,14 +186,80 @@ pub fn push(config: PushConfig) -> Result<()> {
     }
 
     eprintln!(
-        "applied: {} file(s), {} dir(s), {} symlink(s), {} delete(s), {} byte(s)",
+        "applied: {} file(s), {} dir(s), {} symlink(s), {} delete(s), {} byte(s), {} encoded byte(s)",
         stats.files_written,
         stats.dirs_ensured,
         stats.symlinks_written,
         stats.deletes,
-        stats.bytes_written
+        stats.bytes_written,
+        stats.encoded_bytes_read
     );
 
+    Ok(())
+}
+
+fn send_bundle<W: Write>(
+    source_root: &Path,
+    writer: &mut W,
+    entries: &[&ManifestEntry],
+    compression: &CompressionMode,
+) -> Result<()> {
+    struct Prepared {
+        file: BundleFile,
+        bytes: Vec<u8>,
+    }
+
+    let mut prepared = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.kind != EntryKind::File {
+            return Err(FrsError::Protocol(format!(
+                "cannot bundle non-file entry {}",
+                entry.path
+            )));
+        }
+        let path = source_root.join(&entry.path);
+        let mut bytes = Vec::new();
+        File::open(&path)
+            .map_err(|err| FrsError::io(format!("open {}", path.display()), err))?
+            .read_to_end(&mut bytes)
+            .map_err(|err| FrsError::io(format!("read {}", path.display()), err))?;
+        if bytes.len() as u64 != entry.len {
+            return Err(FrsError::Protocol(format!(
+                "source file {} changed during bundling: read {} bytes, expected {}",
+                path.display(),
+                bytes.len(),
+                entry.len
+            )));
+        }
+        let (encoding, encoded) = encode_payload(&path, &bytes, compression)?;
+        prepared.push(Prepared {
+            file: BundleFile {
+                header: TransferHeader {
+                    path: entry.path.clone(),
+                    len: entry.len,
+                    mode: entry.mode,
+                    mtime_sec: entry.mtime_sec,
+                    mtime_nsec: entry.mtime_nsec,
+                    checksum: entry.checksum.clone(),
+                },
+                encoded_len: encoded.len() as u64,
+                encoding,
+            },
+            bytes: encoded,
+        });
+    }
+
+    write_frame(
+        writer,
+        &Frame::Bundle {
+            files: prepared.iter().map(|item| item.file.clone()).collect(),
+        },
+    )?;
+    for item in prepared {
+        writer
+            .write_all(&item.bytes)
+            .map_err(|err| FrsError::io(format!("send bundled {}", item.file.header.path), err))?;
+    }
     Ok(())
 }
 

@@ -8,5 +8,6 @@ pub mod receiver;
 pub mod remote;
 pub mod scan;
 pub mod sender;
+pub mod transfer;
 
 pub use error::{FrsError, Result};

@@ -10,12 +10,13 @@ use crate::cache::MetadataCache;
 use crate::error::{FrsError, Result};
 use crate::filter::PathFilter;
 use crate::model::{
-    validate_relative_path, ApplyStats, EntryKind, PlanAction, SyncOptions, SyncPlan,
+    validate_relative_path, ApplyStats, BundleFile, EntryKind, PlanAction, SyncOptions, SyncPlan,
     TransferHeader, PROTOCOL_VERSION,
 };
 use crate::planner::build_plan;
 use crate::protocol::{read_frame, write_frame, Frame};
 use crate::scan::{hash_file, scan_directory, ScanOptions};
+use crate::transfer::decode_payload;
 
 pub fn serve_stdio() -> Result<()> {
     let stdin = io::stdin();
@@ -101,6 +102,9 @@ fn run_server_inner<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
         match read_frame(reader)? {
             Frame::File { header } => {
                 applier.receive_file(reader, &header)?;
+            }
+            Frame::Bundle { files } => {
+                applier.receive_bundle(reader, &files)?;
             }
             Frame::End => {
                 let stats = applier.finish()?;
@@ -290,27 +294,7 @@ impl ReceiverApplier {
     }
 
     fn receive_file<R: Read>(&mut self, reader: &mut R, header: &TransferHeader) -> Result<()> {
-        validate_relative_path(&header.path)?;
-
-        if self.options.dry_run {
-            return Err(FrsError::Protocol(format!(
-                "sender sent file {} during dry-run",
-                header.path
-            )));
-        }
-
-        if !self.expected_files.contains(&header.path) {
-            return Err(FrsError::Protocol(format!(
-                "unexpected file payload for {}",
-                header.path
-            )));
-        }
-        if !self.received_files.insert(header.path.clone()) {
-            return Err(FrsError::Protocol(format!(
-                "duplicate file payload for {}",
-                header.path
-            )));
-        }
+        self.claim_file(header)?;
 
         let dest_path = self.destination_path(&header.path)?;
         if let Some(parent) = dest_path.parent() {
@@ -368,8 +352,114 @@ impl ReceiverApplier {
         if let Some(cache) = self.cache.as_mut() {
             cache.record_filesystem_path(&self.root, &header.path, header.checksum.clone())?;
         }
+        self.stats.encoded_bytes_read += header.len;
         self.stats.files_written += 1;
         self.stats.bytes_written += header.len;
+        Ok(())
+    }
+
+    fn receive_bundle<R: Read>(&mut self, reader: &mut R, files: &[BundleFile]) -> Result<()> {
+        for file in files {
+            let mut encoded = vec![0_u8; file.encoded_len as usize];
+            reader.read_exact(&mut encoded).map_err(|err| {
+                FrsError::io(format!("receive bundled {}", file.header.path), err)
+            })?;
+            let decoded = decode_payload(&file.encoding, encoded, file.header.len)?;
+            self.receive_file_bytes(&file.header, &decoded)?;
+            self.stats.encoded_bytes_read += file.encoded_len;
+        }
+        Ok(())
+    }
+
+    fn receive_file_bytes(&mut self, header: &TransferHeader, bytes: &[u8]) -> Result<()> {
+        self.claim_file(header)?;
+        if bytes.len() as u64 != header.len {
+            return Err(FrsError::Protocol(format!(
+                "file {} bundle length was {}, expected {}",
+                header.path,
+                bytes.len(),
+                header.len
+            )));
+        }
+
+        let dest_path = self.destination_path(&header.path)?;
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| FrsError::io(format!("create parent {}", parent.display()), err))?;
+        }
+
+        let temp_path = self.next_temp_path(&dest_path);
+        let mut temp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|err| {
+                FrsError::io(format!("create temp file {}", temp_path.display()), err)
+            })?;
+
+        temp_file
+            .write_all(bytes)
+            .map_err(|err| FrsError::io(format!("write bundled {}", header.path), err))?;
+        temp_file
+            .sync_all()
+            .map_err(|err| FrsError::io(format!("sync temp file {}", temp_path.display()), err))?;
+        drop(temp_file);
+
+        if let Some(expected) = &header.checksum {
+            let actual = hash_file(&temp_path)?;
+            if &actual != expected {
+                let _ = fs::remove_file(&temp_path);
+                return Err(FrsError::Protocol(format!(
+                    "checksum mismatch for {}: expected {expected}, got {actual}",
+                    header.path
+                )));
+            }
+        }
+
+        if self.options.preserve_mode {
+            set_mode(&temp_path, header.mode)?;
+        }
+        if self.options.preserve_times {
+            set_mtime(&temp_path, header.mtime_sec, header.mtime_nsec)?;
+        }
+
+        fs::rename(&temp_path, &dest_path).map_err(|err| {
+            FrsError::io(
+                format!("rename {} to {}", temp_path.display(), dest_path.display()),
+                err,
+            )
+        })?;
+
+        if let Some(cache) = self.cache.as_mut() {
+            cache.record_filesystem_path(&self.root, &header.path, header.checksum.clone())?;
+        }
+        self.stats.files_written += 1;
+        self.stats.bytes_written += header.len;
+        Ok(())
+    }
+
+    fn claim_file(&mut self, header: &TransferHeader) -> Result<()> {
+        validate_relative_path(&header.path)?;
+
+        if self.options.dry_run {
+            return Err(FrsError::Protocol(format!(
+                "sender sent file {} during dry-run",
+                header.path
+            )));
+        }
+
+        if !self.expected_files.contains(&header.path) {
+            return Err(FrsError::Protocol(format!(
+                "unexpected file payload for {}",
+                header.path
+            )));
+        }
+        if !self.received_files.insert(header.path.clone()) {
+            return Err(FrsError::Protocol(format!(
+                "duplicate file payload for {}",
+                header.path
+            )));
+        }
         Ok(())
     }
 

@@ -3,7 +3,7 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FrsError, Result};
-use crate::model::{ApplyStats, Manifest, SyncOptions, SyncPlan, TransferHeader};
+use crate::model::{ApplyStats, BundleFile, Manifest, SyncOptions, SyncPlan, TransferHeader};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -18,6 +18,9 @@ pub enum Frame {
     },
     File {
         header: TransferHeader,
+    },
+    Bundle {
+        files: Vec<BundleFile>,
     },
     End,
     Done {
